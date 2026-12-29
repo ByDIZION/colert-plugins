@@ -1,9 +1,9 @@
 {
-  "format": 1,
+  "format": 2,
   "items": [
     {
       "description": "Показывает заряд беспроводных устройств прямо на панели задач или значками в трее. Поддерживает Logitech, Razer, SteelSeries, Corsair, HyperX, PlayStation, Xbox, Steam Controller, Bluetooth и другие устройства.\n\nЕсть окно со всеми устройствами, история заряда, уведомления, панель «Сейчас играет», громкость приложений и горячие клавиши. Настройки открываются правым щелчком по виджету.\n\nНе работает одновременно с программой BatteryHub и с модом Battery Live для Windhawk: сначала закройте или выключите их.\n\nОснован на программе [Wireless Device Battery Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor), её автор krisgfx9.",
-      "homepage": "https://github.com/ByDIZION/colert-plugins/blob/main/battery-live/main.cpp",
+      "homepage": "https://github.com/ByDIZION/colert-plugins/blob/main/plugins/battery-live/main.cpp",
       "tags": [
         "батарея",
         "аккумулятор",
@@ -33,14 +33,15 @@
           "sha256": "ac113b7d7b5370fbe28ecf48b8639ac4b5a24cf10c8753c941984d4e52279d8e"
         }
       ],
+      "changes": "1.0.3 (29.12.2026)\n- История изменений видна в Colert.\n\n1.0.2 (29.12.2026)\n- Снимки в тёмной теме, ссылка на оригинал в описании.\n\n1.0.1 (29.12.2026)\n- Снимки экрана на странице плагина.\n\n1.0.0 (29.12.2026)\n- Первая версия для Colert.",
       "id": "battery-live",
       "name": "Battery Live",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "kind": "plugin",
       "summary": "Заряд беспроводных мышей, клавиатур, наушников и геймпадов на панели задач",
       "author": "dizion",
       "license": "GPL-3.0-or-later",
-      "sha256": "b3fdbb6c46fecc4f12cd3a8605278b39abd26b847d7dc7fad1f4134affcccd85",
+      "sha256": "136752ef8b0cad4adb35c8e7ef1fdd5dc260b93a3852ab08586dbaa96234fa4e",
       "icon_url": ""
     }
   ]
