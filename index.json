@@ -1,0 +1,32 @@
+{
+  "format": 1,
+  "items": [
+    {
+      "description": "Показывает заряд беспроводных устройств прямо на панели задач или значками в трее. Поддерживает Logitech, Razer, SteelSeries, Corsair, HyperX, PlayStation, Xbox, Steam Controller, Bluetooth и другие устройства.\n\nЕсть окно со всеми устройствами, история заряда, уведомления, панель «Сейчас играет», громкость приложений и горячие клавиши. Настройки открываются правым щелчком по виджету.\n\nНе работает одновременно с программой BatteryHub и с модом Battery Live для Windhawk: сначала закройте или выключите их.\n\nОснован на программе Wireless Device Battery Monitor (автор krisgfx9). Перенос и изменения: dizion.",
+      "homepage": "https://github.com/krisgfx9/Wireless-Device-Battery-Monitor",
+      "tags": [
+        "батарея",
+        "аккумулятор",
+        "заряд",
+        "мышь",
+        "наушники",
+        "геймпад",
+        "клавиатура",
+        "battery",
+        "mouse",
+        "headset",
+        "gamepad",
+        "keyboard"
+      ],
+      "id": "battery-live",
+      "name": "Battery Live",
+      "version": "1.0.0",
+      "kind": "plugin",
+      "summary": "Заряд беспроводных мышей, клавиатур, наушников и геймпадов на панели задач",
+      "author": "krisgfx9, dizion",
+      "license": "GPL-3.0-or-later",
+      "sha256": "99092f082a4cb5034f718fda1795c7840d4fc1f76d0d160bc95e4293cdf6f539",
+      "icon": true
+    }
+  ]
+}
