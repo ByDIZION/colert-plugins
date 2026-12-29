@@ -17,7 +17,7 @@ name = "Battery Live"
 version = "{version}"
 kind = "plugin"
 summary = "Заряд беспроводных мышей, клавиатур, наушников и геймпадов на панели задач"
-author = "krisgfx9, dizion"
+author = "dizion"
 license = "GPL-3.0-or-later"
 homepage = "https://github.com/ByDIZION/colert-plugins/blob/main/battery-live/main.cpp"
 tags = ["батарея", "аккумулятор", "заряд", "мышь", "наушники", "геймпад", "клавиатура", "battery", "mouse", "headset", "gamepad", "keyboard"]
@@ -29,7 +29,7 @@ description = """
 
 Не работает одновременно с программой BatteryHub и с модом Battery Live для Windhawk: сначала закройте или выключите их.
 
-Основан на программе Wireless Device Battery Monitor, автор krisgfx9 (github.com/krisgfx9/Wireless-Device-Battery-Monitor). Перенос и изменения: dizion.
+Основан на программе [Wireless Device Battery Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor), её автор krisgfx9.
 """
 */
 '''
