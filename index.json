@@ -22,15 +22,15 @@
       "photos": [
         {
           "file": "1.png",
-          "sha256": "98873d8b6567177327f3886a847860699012b75f02a192e10f25bb902dc7a5b0"
+          "sha256": "c5f7926cb9fb4a21c6bccb5a0f3711fee5428fb89d33b52935a291435f16cc8f"
         },
         {
           "file": "2.png",
-          "sha256": "198a822db48c7e47237d829a812fe4f34bed2e6dd204e130f6331f6dfd9bce99"
+          "sha256": "729d4f224ecee4821ed05a4a0685ea8c8359dddbe818bdb197c8a0881f578945"
         },
         {
           "file": "3.png",
-          "sha256": "b8ebcad9fa1a5a10b98969d05d067f87b065c2c496ef686be51872ce0064ffaa"
+          "sha256": "ac113b7d7b5370fbe28ecf48b8639ac4b5a24cf10c8753c941984d4e52279d8e"
         }
       ],
       "id": "battery-live",
