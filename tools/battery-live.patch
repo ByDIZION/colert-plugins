@@ -1,0 +1,107 @@
+--- a/plugins/battery-live/main.cpp
++++ b/plugins/battery-live/main.cpp
+@@ -7072,7 +7072,8 @@
+ Show time to empty in the menu and tooltips = Показывать время до разряда в меню и подсказках
+ Time since charge = Время после зарядки
+ Awake time (rough) = Время работы (примерно)
+-Show estimated time instead of % (when available) = Показывать оставшееся время вместо % (если известно)
++Show estimated time instead of % (when available) = Показывать рядом с % оставшееся время (если известно)
++Devices: {count} = Устройств: {count}
+ Battery style = Вид батареи
+ Icon = Значок
+ Icon (compact, percentage) = Значок (компактный, проценты)
+@@ -68513,7 +68514,7 @@
+ 
+ namespace menu_devices {
+ 
+-constexpr size_t kPlaces = 6;
++constexpr size_t kPlaces = 14;
+ 
+ struct Item {
+     bool low = false;    // at or below its warning level
+@@ -68671,6 +68672,9 @@
+ const int HEIGHT_OFFSETS[] = { -15, -10, -5, 0, 5, 10, 15 };
+ // The strip's microphone item reports this id when clicked (devices report 1 + their index).
+ constexpr WPARAM kMicClickId = 0x10000;
++constexpr WPARAM kGroupClickId = 0x10001;  // Colert: one item for all devices when there are many
++constexpr size_t kMostOnStrip = 5;
++constexpr UINT WM_COLERT_OPEN = WM_APP + 95;
+ std::vector<std::wstring> g_stripKeys;  // the device behind each of the strip's items (earbuds can have several)
+ void RefreshSoon(UINT ms);
+ bool g_autoDetect = false;  // "Try to read unknown devices": shared protocol families on unclaimed devices (off by default)
+@@ -70031,7 +70035,11 @@
+             // Never present a prediction as a live measurement for asleep, charging or full devices.
+             if (g_runtimeWidget && g_recordHistory && !batteryOnly && !e->st.asleep &&
+                 !e->st.OnExternalPower() && !e->st.PowerPending())
++            {
++                // Colert: the time goes after the level, not instead of it.
+                 it.text = battery_history::EstimatedRuntimeText(e->st.key);
++                if (!it.text.empty() && it.percent >= 0) it.text = std::to_wstring(it.percent) + L"% " + it.text;
++            }
+             // Insufficient, stale or otherwise unavailable estimates keep the normal battery readout.
+             if (it.text.empty()) it.text = T(e->st.levelText);
+         }
+@@ -70131,6 +70139,29 @@
+         if (!tip.empty()) tip += L"\n";
+         tip += DisplayName_main(*e) + L": " + StatusText(*e);
+     }
++    // Colert: more devices than fit comfortably become one item. Its card names the emptiest one, a click opens the menu with them.
++    size_t shown = 0;
++    for (auto* e : list) shown += (int)HiddenMonitors(e->st.key).size() < widget::TaskbarCount();
++    if (shown > kMostOnStrip) {
++        WidgetItem all;
++        all.kind = DeviceKind::Other;
++        all.icon = "device";
++        all.clickId = (int)kGroupClickId;
++        all.label = std::to_wstring(shown);
++        all.name = TF(L"Devices: {count}", { { L"count", std::to_wstring(shown) } });
++        for (auto* e : list) {
++            const auto view = ViewFor(*e);
++            if (!Usable(*e, view) || view.percent < 0 || view.charging) continue;
++            // The item shows the emptiest device: that is the one to charge first.
++            if (all.percent < 0 || view.percent < all.percent) {
++                all.percent = view.percent;
++                all.side = DisplayName_main(*e) + L": " + std::to_wstring(view.percent) + L"%";
++            }
++            all.low = all.low || view.percent <= device_prefs::WarnLevel(e->st.key);
++        }
++        items.assign(1, all);
++        g_stripKeys.clear();
++    }
+     if (g_micInStrip) {  // the default microphone, after the devices; a click mutes or unmutes it
+         WidgetItem it;
+         it.kind = DeviceKind::Microphone;
+@@ -72024,7 +72055,16 @@
+         look.banner[sub] = DeviceBanner(row, true);
+         if (!e->st.via.empty()) {  // the connection, moved off the device line (PR #3292)
+             AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, TF(L"Connection: {connection}", { { L"connection", T(e->st.via) } }).c_str());
+-            AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
++        }
++        {  // Colert: the latest reading and the forecast, the same as on the hover card
++            const auto view = ViewFor(*e);
++            if (view.readingTick) {
++                const auto fresh = FreshnessRow(view);
++                AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, (fresh.first + L": " + fresh.second).c_str());
++            }
++            const std::wstring left = g_recordHistory && Usable(*e, view) && !e->st.OnExternalPower() ? battery_history::RemainingText(k) : std::wstring();
++            if (!left.empty()) AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, (std::wstring(T(L"Estimated time to empty")) + L": " + left).c_str());
++            if (GetMenuItemCount(sub) > 0) AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+         }
+         AppendMenuW(sub, MF_STRING | (IsHidden(k) ? 0 : MF_CHECKED), base + DEV_TOGGLE, g_wantWidget ? T(L"Show on the taskbar") : T(L"Show in the tray"));
+         if (g_wantWidget && !menuMonitor.empty())
+@@ -72551,13 +72591,14 @@
+                 }
+             }
+             return 0;
++        case WM_COLERT_OPEN: settings_window::Show(); return 0;
+         case WM_WIDGET_CLICK: {  // left click on a device: its history; on the microphone item: mute or unmute
+             if (wp == kMicClickId) {
+                 audio_mute::Toggle(audio_mute::Flow::Capture);
+                 RefreshMic();
+                 return 0;
+             }
+-            if (wp && wp <= g_stripKeys.size()) OpenHistory(g_stripKeys[wp - 1]);
++            if (wp != kGroupClickId && wp && wp <= g_stripKeys.size()) OpenHistory(g_stripKeys[wp - 1]);
+             else ShowMenu();
+             return 0;
+         }

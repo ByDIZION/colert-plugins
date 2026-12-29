@@ -1,41 +1,11 @@
-/*colert
-id = "taskbar-styler"
-name = "Стиль панели задач"
-version = "1.0.0"
-kind = "plugin"
-summary = "Прозрачная, цветная или парящая панель задач Windows 11, которая умеет подстраиваться под обои и время суток"
-author = "dizion"
-license = "GPL-3.0-or-later"
-tags = ["панель задач", "прозрачность", "тема", "оформление", "кастомизация", "остров", "обои", "taskbar", "styler", "theme", "transparent", "acrylic"]
-icon = "https://raw.githubusercontent.com/ByDIZION/colert-plugins/main/drafts/taskbar-styler/icon.png"
-photos = ["https://raw.githubusercontent.com/ByDIZION/colert-plugins/main/drafts/taskbar-styler/photos/1.png", "https://raw.githubusercontent.com/ByDIZION/colert-plugins/main/drafts/taskbar-styler/photos/2.png", "https://raw.githubusercontent.com/ByDIZION/colert-plugins/main/drafts/taskbar-styler/photos/3.png"]
-libs = ["oleaut32", "uuid", "windowscodecs", "comdlg32", "dwmapi"]
-description = """
-Меняет вид панели задач Windows 11: фон, форму, цвет, часы и значки. Всё применяется сразу, перезагрузка не нужна.
-
-• Шесть готовых стилей, каждый можно подправить под себя.
-• Цвет сам подстраивается под обои или меняется в течение дня: утром тёплый, днём голубой, ночью тёмный.
-• Форма «Остров»: панель с круглыми углами отрывается от края экрана.
-• Можно скрыть линию сверху, дату, стрелку, язык и угловую полоску.
-• «Свои правила» для тех, кто знает, как устроена панель: подойдут названия элементов из [этого справочника](https://github.com/ramensoftware/windows-11-taskbar-styling-guide).
-
-Настройки открываются кнопкой «Настроить» в Colert. Если остановить или удалить плагин, панель станет прежней.
-
-Нужна Windows 11 версии 22H2 или новее. Не включайте вместе с TranslucentTB и модом Windows 11 Taskbar Styler: они меняют то же самое.
-
-Идея и названия элементов панели взяты у мода [Windows 11 Taskbar Styler](https://windhawk.net/mods/windows-11-taskbar-styler), его автор m417z. Код написан заново.
-"""
-changes = """
-1.0.0 (29.12.2026)
-- Первая версия.
-"""
-*/
-
 // Плагин состоит из двух частей в одном файле.
 //   Настройщик работает в процессе Colert: окно, цвета, правила.
-//   Помощник работает внутри Проводника: получает от Windows дерево элементов панели и меняет их свойства.
+//   Помощник работает внутри процесса Windows, который рисует нужную часть экрана: получает от Windows дерево её
+//   элементов и меняет их свойства.
 // Помощника загружает сама Windows через интерфейс диагностики XAML, которым пользуется и Visual Studio.
 // Функции системы плагин не перехватывает, а перед изменением запоминает прежнее значение и потом возвращает его.
+//
+// Файл собран из shared/styler.cpp и своей части: python tools/bundle.py
 
 #include <initguid.h>
 #include <objbase.h>
@@ -44,9 +14,12 @@ changes = """
 #include <inspectable.h>
 #include <winstring.h>
 #include <xamlom.h>
+#include <aclapi.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
+#include <winternl.h>
 #include <wincodec.h>
 #include <windowsx.h>
 
@@ -54,6 +27,7 @@ changes = """
 #include <atomic>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -63,8 +37,7 @@ changes = """
 
 namespace {
 
-// {6E0F4C2B-93B1-4B7C-8D0E-5C1F2A7B9D34}
-constexpr GUID kAgentClass = { 0x6e0f4c2b, 0x93b1, 0x4b7c, { 0x8d, 0x0e, 0x5c, 0x1f, 0x2a, 0x7b, 0x9d, 0x34 } };
+//@top
 
 HMODULE ThisModule() {
     HMODULE module = nullptr;
@@ -122,11 +95,16 @@ std::vector<std::wstring> Split(const std::wstring& s, wchar_t by) {
     }
 }
 
-HANDLE SharedEvent(const wchar_t* name, DWORD owner) {
-    return CreateEventW(nullptr, FALSE, FALSE, (L"Local\\ColertTaskbar." + std::to_wstring(owner) + L"." + name).c_str());
-}
+// Общая память настройщика и помощника. Помощник может работать в процессе без доступа к файлам пользователя,
+// поэтому и правила, и журнал передаются здесь.
+struct Channel {
+    wchar_t style[1 << 16];
+    volatile LONG logged;
+    wchar_t log[1 << 15];
+};
+enum Link { kSection, kReady, kApply, kStop, kGone, kOwner, kLinks };
 
-// ================================================================ Помощник в Проводнике
+// ================================================================ Помощник
 
 namespace agent {
 
@@ -155,8 +133,9 @@ struct Step {
 struct Rule {
     std::vector<Step> path;  // от предка к самому элементу
     std::vector<std::pair<std::wstring, std::wstring>> values;
-    std::wstring text;
-    bool used = false;
+    int up = 0;              // значения получает предок, на столько ступеней выше найденного элемента
+    std::wstring condition;  // путь к элементу, который должен быть (или не быть) в дереве
+    bool present = true;
 };
 struct Saved {
     unsigned index = 0;
@@ -164,25 +143,42 @@ struct Saved {
     // Держим сам объект, а не его номер: номера Windows забывает и отдаёт другим объектам.
     std::shared_ptr<IInspectable> before;
     std::wstring now;
+    std::shared_ptr<struct Fill> fill;  // только у фона
 };
 struct Element {
     std::wstring type, name;
     InstanceHandle parent = 0;
     std::map<std::wstring, Saved> saved;
+    std::map<std::wstring, std::wstring> given;  // значения от правил с «^»
+};
+struct Condition {
+    std::vector<Step> path;
+    bool known = false, seen = false;
 };
 
 std::atomic<long> g_objects = 0;
 std::mutex g_lock;
 std::map<InstanceHandle, Element> g_tree;
 std::vector<Rule> g_rules;
-std::wstring g_dir;
-DWORD g_owner = 0;
+std::atomic<bool> g_force = false;  // выставить значения заново, даже если мы их уже ставили
+std::map<std::wstring, Condition> g_conditions;
+HANDLE g_link[kLinks];
+Channel* g_channel;
 std::atomic<int> g_seen = 0, g_changed = 0, g_failed = 0;
 
 Ptr<IVisualTreeService3> g_service;
 Ptr<IXamlDiagnostics> g_diagnostics;
 
-void Log(const std::wstring& text) { WriteAll(g_dir + L"\\agent.log", Narrow(text) + "\n", OPEN_ALWAYS); }
+void Log(const std::wstring& text) {
+    static std::mutex lock;
+    std::lock_guard guard(lock);
+    const LONG at = g_channel->logged, room = static_cast<LONG>(std::size(g_channel->log)) - at - 1;
+    const LONG n = std::min<LONG>(room, static_cast<LONG>(text.size()));
+    if (n <= 0) return;
+    std::copy_n(text.data(), n, g_channel->log + at);
+    g_channel->log[at + n] = L'\n';
+    InterlockedExchange(&g_channel->logged, at + n + 1);
+}
 
 std::wstring Code(HRESULT hr) {
     wchar_t code[16];
@@ -190,9 +186,22 @@ std::wstring Code(HRESULT hr) {
     return code;
 }
 
+std::vector<Step> ParsePath(const std::wstring& text) {
+    std::vector<Step> path;
+    for (const std::wstring& part : Split(text, L'>')) {
+        const size_t hash = part.find(L'#');
+        path.push_back({ part.substr(0, hash), hash == std::wstring::npos ? L"" : part.substr(hash + 1) });
+    }
+    return path;
+}
+
 // Правила: строка без отступа это путь к элементу, под ней строки с отступом «Свойство = значение».
+// «? путь» и «! путь»: дальше правила для случая, когда такой элемент есть или его нет. «*» снимает условие.
+// «путь ^2»: значения получит предок на две ступени выше.
 std::vector<Rule> ParseRules(const std::wstring& text) {
     std::vector<Rule> rules;
+    std::wstring condition;
+    bool present = true;
     size_t first = 0;  // начало группы: один список свойств может относиться к нескольким путям через запятую
     for (const std::wstring& raw : [&] {
              std::vector<std::wstring> lines;
@@ -216,13 +225,18 @@ std::vector<Rule> ParseRules(const std::wstring& text) {
             continue;
         }
         first = rules.size();
+        if (line[0] == L'?' || line[0] == L'!' || line == L"*") {
+            condition = Trim(line.substr(1));
+            present = line[0] == L'?';
+            continue;
+        }
         for (const std::wstring& one : Split(line, L',')) {
             Rule rule;
-            rule.text = one;
-            for (const std::wstring& part : Split(one, L'>')) {
-                const size_t hash = part.find(L'#');
-                rule.path.push_back({ part.substr(0, hash), hash == std::wstring::npos ? L"" : part.substr(hash + 1) });
-            }
+            const size_t up = one.find(L'^');
+            if (up != std::wstring::npos) rule.up = _wtoi(one.c_str() + up + 1);
+            rule.path = ParsePath(Trim(one.substr(0, up)));
+            rule.condition = condition;
+            rule.present = present;
             rules.push_back(rule);
         }
     }
@@ -238,20 +252,39 @@ bool Matches(const Step& step, const Element& e) {
 }
 
 // Вызывать под g_lock.
-std::map<std::wstring, std::wstring> Wanted(InstanceHandle handle) {
-    std::map<std::wstring, std::wstring> wanted;
-    for (Rule& rule : g_rules) {
-        InstanceHandle at = handle;
-        bool fits = true;
-        for (size_t i = rule.path.size(); i-- > 0 && fits;) {
-            const auto it = g_tree.find(at);
-            fits = it != g_tree.end() && Matches(rule.path[i], it->second);
-            if (fits) at = it->second.parent;
-        }
-        if (!fits) continue;
-        rule.used = true;
-        for (const auto& [name, value] : rule.values) wanted[name] = value;
+bool Fits(const std::vector<Step>& path, InstanceHandle at) {
+    for (size_t i = path.size(); i-- > 0;) {
+        const auto it = g_tree.find(at);
+        if (it == g_tree.end() || !Matches(path[i], it->second)) return false;
+        at = it->second.parent;
     }
+    return true;
+}
+
+// Вызывать под g_lock. В raised попадают предки, которым достались значения этого элемента.
+std::map<std::wstring, std::wstring> Wanted(InstanceHandle handle, std::vector<InstanceHandle>& raised) {
+    for (auto& [text, c] : g_conditions) {
+        if (c.seen || !Fits(c.path, handle)) continue;
+        c.seen = true;
+        if (!c.known) SetEvent(g_link[kApply]);  // раскладка оказалась другой, применим правила заново
+    }
+    std::map<std::wstring, std::wstring> wanted;
+    for (const Rule& rule : g_rules) {
+        if (!rule.condition.empty() && g_conditions[rule.condition].known != rule.present) continue;
+        if (!Fits(rule.path, handle)) continue;
+        if (!rule.up) {
+            for (const auto& [name, value] : rule.values) wanted[name] = value;
+            continue;
+        }
+        InstanceHandle at = handle;
+        for (int i = 0; i < rule.up; i++) at = g_tree.contains(at) ? g_tree[at].parent : 0;
+        const auto it = g_tree.find(at);
+        if (it == g_tree.end()) continue;
+        for (const auto& [name, value] : rule.values) it->second.given[name] = value;
+        raised.push_back(at);
+    }
+    if (const auto it = g_tree.find(handle); it != g_tree.end())
+        for (const auto& [name, value] : it->second.given) wanted[name] = value;
     return wanted;
 }
 
@@ -294,29 +327,75 @@ MIDL_INTERFACE("9891c6bd-534f-4955-b85a-8a8dc0dca602")
 IXamlReaderStatics : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE Load(HSTRING xaml, IInspectable** result) = 0;
 };
+// Фон у Border и у панелей (Grid, StackPanel). Описаны только нужные функции, порядок важен.
+struct IBorder : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_BorderBrush(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_BorderBrush(IInspectable*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_BorderThickness(void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_BorderThickness(RECT) = 0;  // Thickness не вызываем, важно только место в таблице
+    virtual HRESULT STDMETHODCALLTYPE get_Background(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Background(IInspectable*) = 0;
+};
+struct IPanel : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Children(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Background(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_Background(IInspectable*) = 0;
+};
+struct IBorderStatics : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_BorderBrushProperty(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_BorderThicknessProperty(IInspectable**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_BackgroundProperty(IInspectable**) = 0;
+};
+struct IPanelStatics : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_BackgroundProperty(IInspectable**) = 0;
+};
+struct IPropertyChanged : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(IInspectable* sender, IInspectable* property) = 0;
+};
+struct IDependencyObject2 : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE RegisterPropertyChangedCallback(IInspectable* property, IPropertyChanged* callback, INT64* token) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterPropertyChangedCallback(IInspectable* property, INT64 token) = 0;
+};
+constexpr GUID kBorder = { 0x797c4539, 0x45bd, 0x4633, { 0xa0, 0x44, 0xbf, 0xb0, 0x2e, 0xf5, 0x17, 0x0f } };
+constexpr GUID kPanel = { 0xa50a4bbd, 0x8361, 0x469c, { 0x90, 0xda, 0xe9, 0xa4, 0x0c, 0x74, 0x74, 0xdf } };
+constexpr GUID kBorderStatics = { 0xb81d1639, 0xe911, 0x4fd7, { 0xa4, 0xc4, 0xb9, 0xc7, 0xf0, 0x08, 0xb7, 0xfc } };
+constexpr GUID kPanelStatics = { 0xf23d6b5d, 0x8330, 0x47a6, { 0xa0, 0x46, 0x25, 0xf5, 0x09, 0xb2, 0x52, 0x32 } };
+constexpr GUID kPropertyChanged = { 0x45883d16, 0x27bf, 0x4bc1, { 0xac, 0x26, 0x94, 0xc1, 0x60, 0x1f, 0x3a, 0x49 } };
+constexpr GUID kDependencyObject2 = { 0x29fed85d, 0x3d22, 0x43a1, { 0xad, 0xd0, 0x17, 0x02, 0x7c, 0x08, 0xb2, 0x12 } };
 constexpr GUID kXamlReader = { 0x9891c6bd, 0x534f, 0x4955, { 0xb8, 0x5a, 0x8a, 0x8d, 0xc0, 0xdc, 0xa6, 0x02 } };
+
+// Строка WinRT. Функции берём из combase.dll на ходу, чтобы не требовать лишних библиотек при сборке.
+struct Hstring {
+    HSTRING s = nullptr;
+    explicit Hstring(std::wstring_view text) {
+        static const auto make = Function<HRESULT(WINAPI*)(PCWSTR, UINT32, HSTRING*)>("WindowsCreateString");
+        if (make) make(text.data(), static_cast<UINT32>(text.size()), &s);
+    }
+    ~Hstring() {
+        static const auto drop = Function<HRESULT(WINAPI*)(HSTRING)>("WindowsDeleteString");
+        if (drop) drop(s);
+    }
+    template <class F>
+    static F Function(const char* name) {
+        return reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"combase.dll"), name)));
+    }
+};
+
+template <class T>
+HRESULT Statics(std::wstring_view type, const GUID& id, Ptr<T>& out) {
+    static const auto get = Hstring::Function<HRESULT(WINAPI*)(HSTRING, REFIID, void**)>("RoGetActivationFactory");
+    return get ? get(Hstring(type).s, id, reinterpret_cast<void**>(&out.p)) : E_NOTIMPL;
+}
 
 HRESULT LoadXaml(std::wstring xaml, InstanceHandle& made) {
     // Пространство имён дописываем сами, чтобы правила были короче.
     if (xaml.find(L"xmlns=") == std::wstring::npos)
         xaml.insert(xaml.find_first_of(L" />", 1), L" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"");
-    static const HMODULE base = GetModuleHandleW(L"combase.dll");
-    static const auto make = reinterpret_cast<HRESULT(WINAPI*)(PCWSTR, UINT32, HSTRING*)>(reinterpret_cast<void*>(GetProcAddress(base, "WindowsCreateString")));
-    static const auto drop = reinterpret_cast<HRESULT(WINAPI*)(HSTRING)>(reinterpret_cast<void*>(GetProcAddress(base, "WindowsDeleteString")));
-    static const auto factory = reinterpret_cast<HRESULT(WINAPI*)(HSTRING, REFIID, void**)>(reinterpret_cast<void*>(GetProcAddress(base, "RoGetActivationFactory")));
-    if (!make || !drop || !factory) return E_NOTIMPL;
-    HSTRING type = nullptr, text = nullptr;
-    constexpr std::wstring_view name = L"Windows.UI.Xaml.Markup.XamlReader";
-    make(name.data(), static_cast<UINT32>(name.size()), &type);
-    make(xaml.data(), static_cast<UINT32>(xaml.size()), &text);
     Ptr<IXamlReaderStatics> reader;
     Ptr<IInspectable> object;
-    HRESULT hr = factory(type, kXamlReader, reinterpret_cast<void**>(&reader.p));
-    if (SUCCEEDED(hr)) hr = reader->Load(text, &object.p);
-    if (SUCCEEDED(hr)) hr = g_diagnostics->GetHandleFromIInspectable(object.p, &made);
-    drop(type);
-    drop(text);
-    return hr;
+    HRESULT hr = Statics(L"Windows.UI.Xaml.Markup.XamlReader", kXamlReader, reader);
+    if (SUCCEEDED(hr)) hr = reader->Load(Hstring(xaml).s, &object.p);
+    return SUCCEEDED(hr) ? g_diagnostics->GetHandleFromIInspectable(object.p, &made) : hr;
 }
 
 // #цвет, acrylic(#цвет, плотность, #цвет без эффектов), gradient(#цвет, #цвет, …) или готовая разметка <…Brush … />.
@@ -337,66 +416,6 @@ HRESULT MakeBrush(const std::wstring& text, InstanceHandle& made) {
     return LoadXaml(xaml + L"</LinearGradientBrush>", made);
 }
 
-std::shared_ptr<IInspectable> CurrentValue(InstanceHandle handle, unsigned index) {
-    InstanceHandle value = 0;
-    IInspectable* object = nullptr;
-    if (FAILED(g_service->GetProperty(handle, index, &value)) || !value || FAILED(g_diagnostics->GetIInspectableFromHandle(value, &object))) return {};
-    return { object, [](IInspectable* p) { if (p) p->Release(); } };
-}
-
-HRESULT Restore(InstanceHandle handle, const Saved& s) {
-    InstanceHandle value = 0;
-    if (!s.local || !s.before || FAILED(g_diagnostics->GetHandleFromIInspectable(s.before.get(), &value))) return g_service->ClearProperty(handle, s.index);
-    return g_service->SetProperty(handle, value, s.index);
-}
-
-// Приводит один элемент к правилам. Работает в том потоке, где живёт элемент, и не держит g_lock во время вызовов XAML.
-void Dress(InstanceHandle handle) {
-    std::map<std::wstring, std::wstring> wanted;
-    std::map<std::wstring, Saved> saved;
-    std::wstring who;
-    {
-        std::lock_guard lock(g_lock);
-        wanted = Wanted(handle);
-        const Element& e = g_tree[handle];
-        saved = e.saved;
-        who = e.type + L"#" + e.name;
-    }
-    if (wanted.empty() && saved.empty()) return;
-    for (auto it = saved.begin(); it != saved.end();) {
-        if (wanted.contains(it->first)) {
-            ++it;
-            continue;
-        }
-        if (const HRESULT hr = Restore(handle, it->second); FAILED(hr)) Log(who + L": не вернулось " + it->first + L", " + Code(hr));
-        it = saved.erase(it);
-    }
-    for (const auto& [name, value] : wanted) {
-        const auto old = saved.find(name);
-        if (old != saved.end() && old->second.now == value) continue;
-        const Property p = FindProperty(handle, name);
-        if (!p.found) {
-            Log(who + L": нет свойства " + name);
-            g_failed++;
-            continue;
-        }
-        InstanceHandle made = 0;
-        HRESULT hr = p.type.ends_with(L".Brush") ? MakeBrush(value, made) : Create(p.type, value, made);
-        Saved s = old == saved.end() ? Saved{ p.index, p.local, p.local ? CurrentValue(handle, p.index) : nullptr, L"" } : old->second;
-        if (SUCCEEDED(hr)) hr = g_service->SetProperty(handle, made, p.index);
-        if (FAILED(hr)) {
-            Log(who + L": " + name + L" = " + value + L" (" + p.type + L") не подошло, " + Code(hr));
-            g_failed++;
-            continue;
-        }
-        s.now = value;
-        saved[name] = s;
-        g_changed++;
-    }
-    std::lock_guard lock(g_lock);
-    if (const auto it = g_tree.find(handle); it != g_tree.end()) it->second.saved = saved;
-}
-
 template <class Interface>
 struct Object : Interface {
     std::atomic<ULONG> refs = 1;
@@ -410,6 +429,153 @@ struct Object : Interface {
     }
 };
 
+using Held = std::shared_ptr<IInspectable>;
+Held Hold(IInspectable* taken) {
+    return { taken, [](IInspectable* p) { if (p) p->Release(); } };
+}
+
+// Фон элемента. В меню «Пуск» и в уведомлениях Windows задаёт его «состоянием», которое сильнее обычного значения и
+// возвращается при каждом открытии окна. Поэтому ставим фон так, как это сделала бы сама программа, и следим за сменой.
+struct Fill {
+    struct Changed final : Object<IPropertyChanged> {
+        Fill* owner = nullptr;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+            const bool ok = id == __uuidof(IUnknown) || id == kPropertyChanged || id == __uuidof(IAgileObject);
+            *out = ok ? this : nullptr;
+            if (ok) AddRef();
+            return ok ? S_OK : E_NOINTERFACE;
+        }
+        HRESULT STDMETHODCALLTYPE Invoke(IInspectable*, IInspectable*) override {
+            if (!owner || owner->busy) return S_OK;
+            owner->before = owner->Get();  // это новое значение самой Windows, его потом и вернём
+            owner->Put(owner->ours.get());
+            return S_OK;
+        }
+    };
+    Ptr<IBorder> border;
+    Ptr<IPanel> panel;
+    Ptr<IDependencyObject2> element;
+    Ptr<IInspectable> property;
+    Held before, ours;
+    Changed* callback = nullptr;
+    INT64 token = 0;
+    bool busy = false;
+
+    // Пусто, если это не Border и не панель.
+    static std::shared_ptr<Fill> Of(InstanceHandle handle) {
+        IInspectable* raw = nullptr;
+        if (FAILED(g_diagnostics->GetIInspectableFromHandle(handle, &raw)) || !raw) return {};
+        const Held object = Hold(raw);
+        auto fill = std::make_shared<Fill>();
+        if (SUCCEEDED(raw->QueryInterface(kBorder, reinterpret_cast<void**>(&fill->border.p)))) {
+            Ptr<IBorderStatics> statics;
+            if (SUCCEEDED(Statics(L"Windows.UI.Xaml.Controls.Border", kBorderStatics, statics))) statics->get_BackgroundProperty(&fill->property.p);
+        } else if (SUCCEEDED(raw->QueryInterface(kPanel, reinterpret_cast<void**>(&fill->panel.p)))) {
+            Ptr<IPanelStatics> statics;
+            if (SUCCEEDED(Statics(L"Windows.UI.Xaml.Controls.Panel", kPanelStatics, statics))) statics->get_BackgroundProperty(&fill->property.p);
+        } else {
+            return {};
+        }
+        fill->before = fill->Get();
+        if (fill->property.p && SUCCEEDED(raw->QueryInterface(kDependencyObject2, reinterpret_cast<void**>(&fill->element.p)))) {
+            fill->callback = new Changed;
+            fill->callback->owner = fill.get();
+            fill->element->RegisterPropertyChangedCallback(fill->property.p, fill->callback, &fill->token);
+        }
+        return fill;
+    }
+    Held Get() const {
+        IInspectable* value = nullptr;
+        border.p ? border->get_Background(&value) : panel->get_Background(&value);
+        return Hold(value);
+    }
+    HRESULT Put(IInspectable* value) {
+        busy = true;
+        const HRESULT hr = border.p ? border->put_Background(value) : panel->put_Background(value);
+        busy = false;
+        return hr;
+    }
+    ~Fill() {
+        if (!callback) return;
+        callback->owner = nullptr;
+        if (token) element->UnregisterPropertyChangedCallback(property.p, token);
+        callback->Release();
+    }
+};
+
+std::shared_ptr<IInspectable> CurrentValue(InstanceHandle handle, unsigned index) {
+    InstanceHandle value = 0;
+    IInspectable* object = nullptr;
+    if (FAILED(g_service->GetProperty(handle, index, &value)) || !value || FAILED(g_diagnostics->GetIInspectableFromHandle(value, &object))) return {};
+    return { object, [](IInspectable* p) { if (p) p->Release(); } };
+}
+
+HRESULT Restore(InstanceHandle handle, const Saved& s) {
+    if (s.fill) {
+        const HRESULT hr = s.fill->Put(s.fill->before.get());
+        return s.local ? hr : g_service->ClearProperty(handle, s.index);
+    }
+    InstanceHandle value = 0;
+    if (!s.local || !s.before || FAILED(g_diagnostics->GetHandleFromIInspectable(s.before.get(), &value))) return g_service->ClearProperty(handle, s.index);
+    return g_service->SetProperty(handle, value, s.index);
+}
+
+// Приводит один элемент к правилам. Работает в том потоке, где живёт элемент, и не держит g_lock во время вызовов XAML.
+void Dress(InstanceHandle handle) {
+    std::map<std::wstring, std::wstring> wanted;
+    std::map<std::wstring, Saved> saved;
+    std::vector<InstanceHandle> raised;
+    std::wstring who;
+    {
+        std::lock_guard lock(g_lock);
+        wanted = Wanted(handle, raised);
+        const Element& e = g_tree[handle];
+        saved = e.saved;
+        who = e.type + L"#" + e.name;
+    }
+    for (const InstanceHandle up : raised) Dress(up);
+    if (wanted.empty() && saved.empty()) return;
+    for (auto it = saved.begin(); it != saved.end();) {
+        if (wanted.contains(it->first)) {
+            ++it;
+            continue;
+        }
+        if (const HRESULT hr = Restore(handle, it->second); FAILED(hr)) Log(who + L": не вернулось " + it->first + L", " + Code(hr));
+        it = saved.erase(it);
+    }
+    for (const auto& [name, value] : wanted) {
+        const auto old = saved.find(name);
+        if (old != saved.end() && old->second.now == value && !g_force) continue;
+        const Property p = FindProperty(handle, name);
+        if (!p.found) {
+            Log(who + L": нет свойства " + name);
+            g_failed++;
+            continue;
+        }
+        InstanceHandle made = 0;
+        HRESULT hr = p.type.ends_with(L".Brush") ? MakeBrush(value, made) : Create(p.type, value, made);
+        Saved s = old == saved.end() ? Saved{ p.index, p.local, p.local ? CurrentValue(handle, p.index) : nullptr, L"" } : old->second;
+        if (name == L"Background" && !s.fill) s.fill = Fill::Of(handle);
+        IInspectable* brush = nullptr;
+        if (SUCCEEDED(hr) && s.fill && SUCCEEDED(g_diagnostics->GetIInspectableFromHandle(made, &brush))) {
+            s.fill->ours = Hold(brush);
+            hr = s.fill->Put(brush);
+        } else if (SUCCEEDED(hr)) {
+            hr = g_service->SetProperty(handle, made, p.index);
+        }
+        if (FAILED(hr)) {
+            Log(who + L": " + name + L" = " + value + L" (" + p.type + L") не подошло, " + Code(hr));
+            g_failed++;
+            continue;
+        }
+        s.now = value;
+        saved[name] = s;
+        g_changed++;
+    }
+    std::lock_guard lock(g_lock);
+    if (const auto it = g_tree.find(handle); it != g_tree.end()) it->second.saved.swap(saved);  // прежние значения освободятся уже без замка
+}
+
 struct Watcher final : Object<IVisualTreeServiceCallback2> {
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
         const bool ok = id == __uuidof(IUnknown) || id == __uuidof(IVisualTreeServiceCallback) || id == __uuidof(IVisualTreeServiceCallback2) ||
@@ -420,19 +586,25 @@ struct Watcher final : Object<IVisualTreeServiceCallback2> {
     }
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType change) override {
         if (change == Remove) {
+            Element gone;  // освобождаем уже без замка: деструкторы вызывают XAML
             std::lock_guard lock(g_lock);
-            g_tree.erase(element.Handle);
+            if (const auto it = g_tree.find(element.Handle); it != g_tree.end()) {
+                gone = std::move(it->second);
+                g_tree.erase(it);
+            }
             return S_OK;
         }
         g_seen++;
+        Element other;
         {
             std::lock_guard lock(g_lock);
             Element& e = g_tree[element.Handle];
             const std::wstring type = element.Type ? element.Type : L"";
-            if (e.type != type) e = {};  // по этому адресу уже другой элемент
+            if (e.type != type) other = std::exchange(e, {});  // по этому адресу уже другой элемент
             e.type = type;
             e.name = element.Name ? element.Name : L"";
             e.parent = relation.Parent;
+            e.given.clear();
         }
         Dress(element.Handle);
         return S_OK;  // после ошибки Windows перестала бы сообщать об изменениях
@@ -506,23 +678,36 @@ struct Scope {
 }  // namespace quiet
 
 // При подписке Windows заново перечисляет все элементы, каждый в его потоке. Этим и пользуемся, чтобы сменить стиль.
-bool Apply(Watcher* watcher, const std::wstring& style) {
+bool Apply(Watcher* watcher, const std::wstring& style, bool force = false) {
+    g_force = force;
     static bool advised = false;
-    if (advised) g_service->UnadviseVisualTreeChange(watcher);
     auto rules = ParseRules(style);
-    {
+    HRESULT hr = S_OK;
+    // Второй проход нужен, только если после первого выяснилось, что раскладка панели другая.
+    for (int pass = 0; pass < 2; pass++) {
+        if (advised) g_service->UnadviseVisualTreeChange(watcher);
+        {
+            std::lock_guard lock(g_lock);
+            g_rules = rules;
+            for (const Rule& rule : g_rules)
+                if (!rule.condition.empty() && !g_conditions.contains(rule.condition)) g_conditions[rule.condition].path = ParsePath(rule.condition);
+            for (auto& [text, c] : g_conditions) c.seen = false;
+        }
+        g_seen = g_changed = g_failed = 0;
+        {
+            quiet::Scope quiet;
+            static bool told = false;
+            if (!quiet::t_on && !std::exchange(told, true)) Log(L"Диагностику композиции выключить не удалось");
+            hr = g_service->AdviseVisualTreeChange(watcher);
+        }
+        advised = SUCCEEDED(hr);
+        bool again = false;
         std::lock_guard lock(g_lock);
-        g_rules = std::move(rules);
+        for (auto& [text, c] : g_conditions) again |= std::exchange(c.known, c.seen) != c.seen;
+        if (!again) break;
     }
-    g_seen = g_changed = g_failed = 0;
-    HRESULT hr;
-    {
-        quiet::Scope quiet;
-        static bool told = false;
-        if (!quiet::t_on && !std::exchange(told, true)) Log(L"Диагностику композиции выключить не удалось");
-        hr = g_service->AdviseVisualTreeChange(watcher);
-    }
-    advised = SUCCEEDED(hr);
+    ResetEvent(g_link[kApply]);
+    g_force = false;
     wchar_t text[160];
     swprintf(text, 160, L"Элементов %d, изменено %d, ошибок %d, код %08lX", g_seen.load(), g_changed.load(), g_failed.load(),
              static_cast<unsigned long>(hr));
@@ -532,16 +717,18 @@ bool Apply(Watcher* watcher, const std::wstring& style) {
 
 DWORD WINAPI Main(void*) {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    HANDLE ready = SharedEvent(L"ready", g_owner), apply = SharedEvent(L"apply", g_owner), stop = SharedEvent(L"stop", g_owner),
-           gone = SharedEvent(L"gone", g_owner), owner = OpenProcess(SYNCHRONIZE, FALSE, g_owner);
     auto* watcher = new Watcher;
-    const std::wstring style = g_dir + L"\\style.txt";
-    Apply(watcher, Wide(ReadAll(style)));
-    SetEvent(ready);
-    HANDLE events[] = { stop, owner, apply };  // если настройщик пропал, тоже возвращаем всё как было
-    while (owner && WaitForMultipleObjects(3, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 2) {
-        Apply(watcher, Wide(ReadAll(style)));
-        SetEvent(ready);
+    const auto style = [] { return std::wstring(g_channel->style, wcsnlen(g_channel->style, std::size(g_channel->style))); };
+    Apply(watcher, style());
+    SetEvent(g_link[kReady]);
+    HANDLE events[] = { g_link[kStop], g_link[kOwner], g_link[kApply] };  // если настройщик пропал, тоже возвращаем всё как было
+    // Через секунду после смены стиля выставляем всё ещё раз: Windows могла по-своему расставить то, что изменило размер.
+    bool settle = true;
+    for (;;) {
+        const DWORD what = WaitForMultipleObjects(3, events, FALSE, settle ? 1000 : INFINITE);
+        if (what != WAIT_OBJECT_0 + 2 && what != WAIT_TIMEOUT) break;
+        settle = what != WAIT_TIMEOUT;
+        Apply(watcher, style(), !settle);
     }
     Apply(watcher, L"");
     g_service->UnadviseVisualTreeChange(watcher);
@@ -551,18 +738,18 @@ DWORD WINAPI Main(void*) {
     // Выгружаемся, только если Windows больше не держит наши объекты. Иначе остаёмся в памяти: это безвредно.
     for (int i = 0; i < 30 && g_objects > 0; i++) Sleep(100);
     const bool free = g_objects == 0;
-    Log(free ? L"Панель как была, помощник выгружен" : L"Панель как была, помощник остался в памяти");
-    for (HANDLE h : { ready, apply, stop, owner })
-        if (h) CloseHandle(h);
+    Log(free ? L"Всё как было, помощник выгружен" : L"Всё как было, помощник остался в памяти");
     if (SUCCEEDED(com)) CoUninitialize();
     Sleep(300);
-    SetEvent(gone);
-    CloseHandle(gone);
+    SetEvent(g_link[kGone]);
     {
         std::lock_guard lock(g_lock);
         g_tree.clear();
         g_rules.clear();
+        g_conditions.clear();
     }
+    UnmapViewOfFile(g_channel);
+    for (HANDLE h : g_link) CloseHandle(h);
     if (free) FreeLibraryAndExitThread(ThisModule(), 0);
     return 0;
 }
@@ -577,18 +764,19 @@ struct Tap final : Object<IObjectWithSite> {
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown* site) override {
         if (!site || g_service.p) return S_OK;
         if (FAILED(site->QueryInterface(__uuidof(IXamlDiagnostics), reinterpret_cast<void**>(&g_diagnostics.p)))) return E_FAIL;
-        // Настройщик передаёт свой номер процесса и папку с правилами.
+        // Настройщик передаёт номера объектов, которые он уже открыл для этого процесса.
         BSTR data = nullptr;
         g_diagnostics->GetInitializationData(&data);
-        const std::wstring text = data ? data : L"";
+        const auto numbers = Split(data ? data : L"", L' ');
         SysFreeString(data);
-        const size_t bar = text.find(L'|');
-        if (bar == std::wstring::npos || FAILED(site->QueryInterface(__uuidof(IVisualTreeService3), reinterpret_cast<void**>(&g_service.p)))) {
+        if (numbers.size() == kLinks) {
+            for (int i = 0; i < kLinks; i++) g_link[i] = reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(wcstoull(numbers[i].c_str(), nullptr, 16)));
+            g_channel = static_cast<Channel*>(MapViewOfFile(g_link[kSection], FILE_MAP_ALL_ACCESS, 0, 0, 0));
+        }
+        if (!g_channel || FAILED(site->QueryInterface(__uuidof(IVisualTreeService3), reinterpret_cast<void**>(&g_service.p)))) {
             g_diagnostics.Reset();
             return E_FAIL;
         }
-        g_owner = wcstoul(text.c_str(), nullptr, 10);
-        g_dir = text.substr(bar + 1);
         // Подписываться прямо отсюда нельзя: вызов ждёт этот же поток.
         if (HANDLE thread = CreateThread(nullptr, 0, Main, nullptr, 0, nullptr)) CloseHandle(thread);
         return S_OK;
@@ -630,12 +818,14 @@ bool English() {
 }
 const wchar_t* T(const wchar_t* ru, const wchar_t* en) { return English() ? en : ru; }
 
-enum Background { kNative, kClear, kSolid, kAcrylic, kGradient };
+enum Background { kNative, kClear, kSolid, kAcrylic, kGradient, kGlass, kGlow };
 enum Tone { kOwn, kWallpaper, kDaytime };
 
 struct Options {
-    int background = kClear, tone = kOwn, color = 0x2A3037, density = 70, island = 0, round = 0, text = 0;
-    int noLine = 1, accent = 0, noDate = 0, noChevron = 0, noLanguage = 0, noCorner = 0;
+    int background = kGlass, tone = kOwn, color = 0x323232, density = 15, radius = 15, border = 0, menus = 1;
+    // Дальше у каждого плагина своё, лишнее остаётся нулём.
+    int island = 0, side = 0, round = 0, text = 0, noLine = 0, accent = 0, noDate = 0, noChevron = 0, noLanguage = 0, noCorner = 0;
+    int hideA = 0, hideB = 0, hideC = 0, hideD = 0;
 };
 
 struct Field {
@@ -644,35 +834,30 @@ struct Field {
     int max;
 };
 constexpr Field kFields[] = {
-    { L"background", &Options::background, 4 }, { L"tone", &Options::tone, 2 },          { L"color", &Options::color, 0xFFFFFF },
-    { L"density", &Options::density, 100 },     { L"island", &Options::island, 1 },      { L"round", &Options::round, 1 },
-    { L"text", &Options::text, 2 },             { L"noLine", &Options::noLine, 1 },      { L"accent", &Options::accent, 1 },
-    { L"noDate", &Options::noDate, 1 },         { L"noChevron", &Options::noChevron, 1 }, { L"noLanguage", &Options::noLanguage, 1 },
-    { L"noCorner", &Options::noCorner, 1 },
+    { L"background", &Options::background, 6 }, { L"tone", &Options::tone, 2 },           { L"color", &Options::color, 0xFFFFFF },
+    { L"density", &Options::density, 100 },     { L"radius", &Options::radius, 30 },      { L"border", &Options::border, 1 },
+    { L"menus", &Options::menus, 1 },           { L"island", &Options::island, 1 },       { L"side", &Options::side, 600 },
+    { L"round", &Options::round, 1 },           { L"text", &Options::text, 2 },           { L"noLine", &Options::noLine, 1 },
+    { L"accent", &Options::accent, 1 },         { L"noDate", &Options::noDate, 1 },       { L"noChevron", &Options::noChevron, 1 },
+    { L"noLanguage", &Options::noLanguage, 1 }, { L"noCorner", &Options::noCorner, 1 },   { L"hideA", &Options::hideA, 1 },
+    { L"hideB", &Options::hideB, 1 },           { L"hideC", &Options::hideC, 1 },         { L"hideD", &Options::hideD, 1 },
 };
 
 struct Preset {
     const wchar_t *ru, *en;
     Options options;
 };
-const Preset kPresets[] = {
-    { L"Стекло", L"Glass", {} },
-    { L"Остров", L"Island", { .background = kSolid, .color = 0x1D2126, .density = 88, .island = 1, .round = 1 } },
-    { L"Закат", L"Sunset", { .background = kGradient, .color = 0xD2566E, .density = 85, .accent = 1 } },
-    { L"Хвоя", L"Pine", { .background = kAcrylic, .color = 0x1F5B3F, .density = 55, .accent = 1 } },
-    { L"По обоям", L"Wallpaper", { .background = kAcrylic, .tone = kWallpaper, .density = 55, .island = 1, .round = 1, .accent = 1 } },
-    { L"Сутки", L"Daytime", { .background = kGradient, .tone = kDaytime, .density = 85, .accent = 1 } },
-};
-constexpr int kSwatches[] = { 0x1D2126, 0x1F5B3F, 0x1D4E89, 0x5B3FA0, 0xD2566E, 0xC7772E, 0xE8E6DF };
+constexpr int kSwatches[] = { 0x323232, 0x1F5B3F, 0x1D4E89, 0x5B3FA0, 0xD2566E, 0xC7772E, 0xE8E6DF };
 
 HWND g_window;
-Options g_options;
+const Options& FirstOptions();
+Options g_options = FirstOptions();
 int g_tone = 0;  // цвет, который получился с учётом обоев и времени
 std::wstring g_status;
 bool g_bad = false;
 std::thread& g_ui = *new std::thread;
-HANDLE g_ready, g_apply, g_stop, g_gone, g_quit;
-std::wstring g_copy;  // библиотека, которую загружает Проводник
+HANDLE g_quit;
+std::wstring g_copy;  // библиотека, которую загружает Windows
 FILETIME g_rulesTime{};
 constexpr UINT WM_OPEN = WM_APP + 1, WM_STATUS = WM_APP + 2;
 
@@ -782,53 +967,106 @@ int Partner(int color) {
 
 // ---------------------------------------------------------------- Правила
 
-std::wstring BuildRules() {
+std::wstring Num(double v) {
+    wchar_t text[16];
+    swprintf(text, 16, L"%.2f", v);
+    return text;
+}
+
+// Кисть фона по настройкам. Размытие рисует сама Windows. Если в ней выключены эффекты прозрачности, вместо него будет цвет.
+std::wstring Brush() {
     const Options& o = g_options;
-    g_tone = CurrentTone();
-    const double alpha = o.density / 100.0;
-    std::wstring s;
-    std::wstring bar;
-    if (o.background == kClear) bar += L"  Fill = Transparent\n";
-    if (o.background == kSolid) bar += L"  Fill = " + Hex(g_tone, alpha) + L"\n";
-    if (o.background == kAcrylic) bar += L"  Fill = acrylic(" + Hex(g_tone) + L", " + std::to_wstring(alpha) + L", " + Hex(g_tone, 0.4 + 0.6 * alpha) + L")\n";
-    if (o.background == kGradient) bar += L"  Fill = gradient(" + Hex(g_tone, alpha) + L", " + Hex(Partner(g_tone), alpha) + L")\n";
-    if (o.island) bar += L"  RadiusX = 14\n  RadiusY = 14\n  Margin = 6,3,6,3\n";
-    if (!bar.empty()) s += L"Taskbar.TaskbarFrame > Grid#RootGrid > Taskbar.TaskbarBackground > Grid > Rectangle#BackgroundFill\n" + bar;
-    if (o.noLine || o.island) s += L"Rectangle#BackgroundStroke\n  Visibility = Collapsed\n";
-    if (o.round) s += L"Border#BackgroundElement\n  CornerRadius = 18\n";
-    if (o.accent) {
-        const int accent = Light(g_tone) < 0.6 ? Mix(g_tone, 0xFFFFFF, 0.55) : g_tone;
-        s += L"Rectangle#RunningIndicator\n  Fill = " + Hex(accent) + L"\n";
-    }
-    if (o.text) {
-        s += L"TextBlock#TimeInnerTextBlock, TextBlock#DateInnerTextBlock, TextBlock#InnerTextBlock, TextBlock#LabelControl, TextBlock#SearchBoxTextBlock\n";
-        s += o.text == 1 ? L"  Foreground = #FFFFFFFF\n" : L"  Foreground = #FF101010\n";
-    }
-    const auto hide = [&](int on, const wchar_t* what) {
-        if (on) s += std::wstring(what) + L"\n  Visibility = Collapsed\n";
+    const double d = o.density / 100.0;
+    const auto acrylic = [&](double tint, double luminosity, double without) {
+        return L"<AcrylicBrush TintColor=\"" + Hex(g_tone) + L"\" TintOpacity=\"" + Num(tint) + L"\"" +
+               (luminosity < 0 ? L"" : L" TintLuminosityOpacity=\"" + Num(luminosity) + L"\"") + L" FallbackColor=\"" + Hex(g_tone, without) + L"\"/>";
     };
-    hide(o.noDate, L"TextBlock#DateInnerTextBlock");
-    hide(o.noChevron, L"SystemTray.Stack#NotifyIconStack");
-    hide(o.noLanguage, L"SystemTray.Stack#NonActivatableStack");
-    hide(o.noCorner, L"SystemTray.Stack#ShowDesktopStack");
-    return s + L"\n" + Wide(ReadAll(File(L"rules.txt")));
+    switch (o.background) {
+        case kSolid: return Hex(g_tone, d);
+        case kAcrylic: return acrylic(d, -1, 0.4 + 0.6 * d);
+        case kGradient: return L"gradient(" + Hex(g_tone, d) + L", " + Hex(Partner(g_tone), d) + L")";
+        case kGlass: return acrylic(d, 0, 0.35 + 0.65 * d);
+        case kGlow: return acrylic(0, d, 0.5 + 0.5 * d);
+        default: return L"Transparent";
+    }
+}
+
+// Тонкая светлая рамка, как у стекла.
+const wchar_t* Edge() {
+    return L"<LinearGradientBrush StartPoint=\"0,0\" EndPoint=\"0,1\"><GradientStop Color=\"#60A0A0A0\" Offset=\"0\"/>"
+           L"<GradientStop Color=\"#38606060\" Offset=\"0.3\"/><GradientStop Color=\"#58909090\" Offset=\"1\"/></LinearGradientBrush>";
+}
+
+// Свойства подложки: фон, рамка, углы.
+std::wstring Plate(int radius) {
+    std::wstring s = g_options.background == kNative ? L"" : L"  Background = " + Brush() + L"\n";
+    s += L"  CornerRadius = " + std::to_wstring(radius) + L"\n";
+    if (g_options.border) return s + L"  BorderThickness = 1\n  BorderBrush = " + Edge() + L"\n";
+    return g_options.background == kNative ? s : s + L"  BorderThickness = 0\n";
+}
+
+std::wstring Hide(int on, const wchar_t* what) { return on ? std::wstring(what) + L"\n  Visibility = Collapsed\n" : std::wstring(); }
+
+// ---------------------------------------------------------------- Окно: общие части
+
+enum class Look { Preset, Choice, Swatch, Slider, Check, Button };
+struct Widget {
+    Look look;
+    RECT box;  // при 96 dpi
+    std::wstring text;
+    std::function<bool()> on;
+    std::function<void(int)> act;  // для ползунка новое значение, для остальных ноль
+    int data = 0;
+    int Options::*field = nullptr;  // только у ползунка, data тогда наибольшее значение
+};
+struct Title {
+    int x, y;
+    const wchar_t* text;
+};
+std::vector<Widget> g_widgets;
+std::vector<Title> g_titles;
+void Changed();
+
+Widget& Add(Look look, int x, int y, int w, int h, const wchar_t* text, std::function<bool()> on, std::function<void(int)> act, int data = 0) {
+    return g_widgets.emplace_back(Widget{ look, { x, y, x + w, y + h }, text, std::move(on), std::move(act), data });
+}
+void Choice(int x, int y, int w, int Options::*field, int value, const wchar_t* text) {
+    Add(Look::Choice, x, y, w, 34, text, [=] { return g_options.*field == value; }, [=](int) { g_options.*field = value; Changed(); });
+}
+void Check(int x, int y, int Options::*field, const wchar_t* text) {
+    Add(Look::Check, x, y, 344, 26, text, [=] { return g_options.*field != 0; }, [=](int) { g_options.*field = !(g_options.*field); Changed(); });
+}
+// У процентов единица «%», у размеров её нет.
+void Slider(int y, int Options::*field, int most, const wchar_t* title, const wchar_t* unit) {
+    g_titles.push_back({ 392, y + 3, title });
+    Add(Look::Slider, 510, y, 180, 26, unit, nullptr, [=](int v) { if (g_options.*field != v) { g_options.*field = v; Changed(); } }, most).field = field;
+}
+
+int S(int v);
+void Round(HDC dc, const RECT& r, COLORREF fill, COLORREF line, int radius = 12);
+
+//@plugin
+
+const Options& FirstOptions() { return kPresets[0].options; }
+
+std::wstring BuildRules() {
+    g_tone = CurrentTone();
+    return PluginRules() + L"*\n" + Wide(ReadAll(File(L"rules.txt")));
 }
 
 const wchar_t* RulesHelp() {
     return T(L"// Свои правила. Сохраните файл, и они применятся сразу.\n"
-             L"// Строка без отступа: путь к элементу панели. Под ней с отступом: Свойство = значение.\n"
-             L"// Названия элементов: https://github.com/ramensoftware/windows-11-taskbar-styling-guide\n"
-             L"// Цвет: #AARRGGBB, acrylic(#FF203040, 0.5) или gradient(#FF203040, #FF804060).\n"
+             L"// Строка без отступа: путь к элементу. Под ней с отступом: Свойство = значение.\n"
+             L"// Названия элементов: " GUIDE L"\n"
+             L"// Цвет: #AARRGGBB, acrylic(#FF203040, 0.5), <AcrylicBrush …/> или gradient(#FF203040, #FF804060).\n"
              L"// Состояния (со знаком @), переменные и [условия] из справочника не поддерживаются.\n//\n"
-             L"// Пример: часы крупнее и жёлтые. Уберите // в начале двух строк.\n"
-             L"//TextBlock#TimeInnerTextBlock\n//  Foreground = #FFFFD54A\n",
+             L"// Пример, уберите // в начале двух строк:\n" EXAMPLE,
              L"// Your own rules. Save the file and they apply at once.\n"
-             L"// A line without indent is the path to a taskbar element. Indented lines below it: Property = value.\n"
-             L"// Element names: https://github.com/ramensoftware/windows-11-taskbar-styling-guide\n"
-             L"// Colors: #AARRGGBB, acrylic(#FF203040, 0.5) or gradient(#FF203040, #FF804060).\n"
+             L"// A line without indent is the path to an element. Indented lines below it: Property = value.\n"
+             L"// Element names: " GUIDE L"\n"
+             L"// Colors: #AARRGGBB, acrylic(#FF203040, 0.5), <AcrylicBrush …/> or gradient(#FF203040, #FF804060).\n"
              L"// States (with @), variables and [conditions] from the guide are not supported.\n//\n"
-             L"// Example: a yellow clock. Remove // from the two lines.\n"
-             L"//TextBlock#TimeInnerTextBlock\n//  Foreground = #FFFFD54A\n");
+             L"// Example, remove // from the two lines:\n" EXAMPLE);
 }
 
 void OpenRules() {
@@ -845,26 +1083,51 @@ bool RulesChanged() {
     return changed;
 }
 
-// ---------------------------------------------------------------- Связь с Проводником
+// ---------------------------------------------------------------- Связь с Windows
 
 void Tell(const wchar_t* text, bool bad = false) {
     // Строки постоянные, поэтому указатель можно передать в поток окна.
+    static const wchar_t* last = nullptr;
+    if (std::exchange(last, text) == text) return;
     if (HWND w = g_window) PostMessageW(w, WM_STATUS, bad, reinterpret_cast<LPARAM>(text));
     ColertLog(L"%ls", text);
 }
 
-void ShowAgentLog() {
-    static size_t shown = 0;
-    const std::string log = ReadAll(File(L"agent.log"));
-    if (log.size() < shown) shown = 0;
-    for (const std::wstring& line : Split(Wide(log.substr(shown)), L'\n'))
-        if (!line.empty()) ColertLog(L"%ls", line.c_str());
-    shown = log.size();
+// Процесс Windows, который рисует часть экрана, и связь с помощником в нём.
+struct Target {
+    const wchar_t* name;
+    DWORD pid = 0;
+    bool on = false;
+    int failures = 0;
+    ULONGLONG next = 0;  // раньше этого времени не подключаемся
+    HANDLE link[kLinks]{};
+    Channel* channel = nullptr;
+    LONG shown = 0;
+};
+std::vector<Target> g_targets;
+std::mutex g_targetsLock;
+std::wstring g_style;  // правила под тем же замком
+
+void ShowLog(Target& t) {
+    if (!t.channel) return;
+    const LONG size = t.channel->logged;
+    for (const std::wstring& line : Split(std::wstring(t.channel->log + t.shown, size - t.shown), L'\n'))
+        if (!line.empty()) ColertLog(L"%ls: %ls", t.name, line.c_str());
+    t.shown = size;
+}
+
+void Disconnect(Target& t) {
+    ShowLog(t);
+    if (t.channel) UnmapViewOfFile(std::exchange(t.channel, nullptr));
+    for (HANDLE& h : t.link)
+        if (h) CloseHandle(std::exchange(h, nullptr));
+    t.on = false;
+    t.shown = 0;
 }
 
 using Initialize = HRESULT(WINAPI*)(PCWSTR, DWORD, PCWSTR, PCWSTR, CLSID, PCWSTR);
 
-HRESULT Inject(DWORD explorer, const std::wstring& data) {
+HRESULT Inject(DWORD pid, const std::wstring& data) {
     HMODULE xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const auto start = xaml ? reinterpret_cast<Initialize>(reinterpret_cast<void*>(GetProcAddress(xaml, "InitializeXamlDiagnosticsEx"))) : nullptr;
     if (!start) return E_NOTIMPL;
@@ -872,79 +1135,165 @@ HRESULT Inject(DWORD explorer, const std::wstring& data) {
     GetModuleFileNameW(ThisModule(), self, MAX_PATH * 2);
     HRESULT hr = E_FAIL;
     // Номер свободного подключения заранее неизвестен, поэтому перебираем.
-    // Если панель ещё не построена, не найдётся ни одно: тогда лучше подождать и начать сначала.
+    // Если окно ещё не построено, не найдётся ни одно: тогда лучше подождать и начать сначала.
     const ULONGLONG end = GetTickCount64() + 8000;
     for (int i = 1; i <= 500 && GetTickCount64() < end; i++) {
-        hr = start((L"VisualDiagConnection" + std::to_wstring(i)).c_str(), explorer, nullptr, self, kAgentClass, data.c_str());
+        hr = start((L"VisualDiagConnection" + std::to_wstring(i)).c_str(), pid, nullptr, self, kAgentClass, data.c_str());
         if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;
     }
     return hr;
 }
 
-// Подключение иногда зависает, если Проводник ещё запускается. Поэтому подключаемся из отдельного процесса:
-// тот же colert.exe с той же библиотекой, но с номером Проводника в переменной.
-constexpr wchar_t kTarget[] = L"COLERT_TASKBAR_TARGET";
+// Подключение иногда зависает, если процесс ещё запускается. Поэтому подключаемся из отдельного процесса:
+// тот же colert.exe с той же библиотекой, но с номером процесса в переменной.
+constexpr wchar_t kTargetVariable[] = L"COLERT_STYLER_TARGET";
 
-bool Connect(DWORD explorer) {
-    wchar_t exe[MAX_PATH * 2];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
-    std::wstring line = L"\"" + std::wstring(exe) + L"\" --run \"" + g_copy + L"\"";
-    SetEnvironmentVariableW(kTarget, (std::to_wstring(explorer) + L" " + std::to_wstring(GetCurrentProcessId()) + L"|" + ColertDataDir()).c_str());
-    STARTUPINFOW si{ sizeof si };
-    PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(exe, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    SetEnvironmentVariableW(kTarget, nullptr);
-    if (!ok) return false;
-    HANDLE wait[] = { g_ready, g_quit };
-    const bool ready = WaitForMultipleObjects(2, wait, FALSE, 12000) == WAIT_OBJECT_0;
-    if (WaitForSingleObject(pi.hProcess, ready ? 2000 : 0) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
-    DWORD code = 0;
-    GetExitCodeProcess(pi.hProcess, &code);
-    if (!ready) ColertLog(L"Проводник не принял помощника: %08lX", code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return ready;
+bool Connect(Target& t) {
+    HANDLE process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, t.pid);
+    if (!process) {
+        ColertLog(L"%ls: нет доступа, ошибка %lu", t.name, GetLastError());
+        return false;
+    }
+    t.link[kSection] = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Channel), nullptr);
+    for (int i : { kReady, kApply, kStop, kGone }) t.link[i] = CreateEventW(nullptr, i == kStop, FALSE, nullptr);
+    DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &t.link[kOwner], SYNCHRONIZE, FALSE, 0);
+    t.channel = static_cast<Channel*>(MapViewOfFile(t.link[kSection], FILE_MAP_ALL_ACCESS, 0, 0, 0));
+    HANDLE remote[kLinks]{};
+    std::wstring data;
+    bool ok = t.channel != nullptr;
+    for (int i = 0; i < kLinks && ok; i++) {
+        ok = DuplicateHandle(GetCurrentProcess(), t.link[i], process, &remote[i], 0, FALSE, DUPLICATE_SAME_ACCESS);
+        wchar_t number[24];
+        swprintf(number, 24, L"%ls%llX", i ? L" " : L"", static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(remote[i])));
+        data += number;
+    }
+    if (ok) {
+        {
+            std::lock_guard lock(g_targetsLock);
+            wcsncpy(t.channel->style, g_style.c_str(), std::size(t.channel->style) - 1);
+        }
+        wchar_t exe[MAX_PATH * 2];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+        std::wstring line = L"\"" + std::wstring(exe) + L"\" --run \"" + g_copy + L"\"";
+        SetEnvironmentVariableW(kTargetVariable, (std::to_wstring(t.pid) + L" " + data).c_str());
+        STARTUPINFOW si{ sizeof si };
+        PROCESS_INFORMATION pi{};
+        ok = CreateProcessW(exe, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        SetEnvironmentVariableW(kTargetVariable, nullptr);
+        if (ok) {
+            HANDLE wait[] = { t.link[kReady], g_quit };
+            ok = WaitForMultipleObjects(2, wait, FALSE, 12000) == WAIT_OBJECT_0;
+            if (WaitForSingleObject(pi.hProcess, ok ? 2000 : 0) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+            DWORD code = 0;
+            GetExitCodeProcess(pi.hProcess, &code);
+            if (!ok) ColertLog(L"%ls не принял помощника: %08lX", t.name, code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    if (!ok) {
+        SetEvent(t.link[kStop]);  // вдруг помощник всё же загрузится позже
+        Disconnect(t);
+    }
+    CloseHandle(process);
+    return ok;
 }
 
-// Следит, чтобы помощник был в текущем Проводнике: тот иногда перезапускается.
+std::map<std::wstring, DWORD> FindProcesses() {
+    std::map<std::wstring, DWORD> found;
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W p{ sizeof p };
+    for (BOOL ok = Process32FirstW(list, &p); ok; ok = Process32NextW(list, &p)) {
+        DWORD its = 0;
+        for (const Target& t : g_targets)
+            if (_wcsicmp(t.name, p.szExeFile) == 0 && ProcessIdToSessionId(p.th32ProcessID, &its) && its == session) found[t.name] = p.th32ProcessID;
+    }
+    CloseHandle(list);
+    // Проводников бывает несколько, панель рисует только один.
+    if (found.contains(L"explorer.exe")) {
+        DWORD shell = 0;
+        GetWindowThreadProcessId(FindWindowW(L"Shell_TrayWnd", nullptr), &shell);
+        found[L"explorer.exe"] = shell;
+    }
+    return found;
+}
+
+// Windows усыпляет меню и центр уведомлений, пока они закрыты. Спящий процесс не ответит, ждём, когда его откроют.
+bool Asleep(DWORD pid) {
+    struct {
+        SIZE_T size;
+        PROCESS_BASIC_INFORMATION basic;
+        ULONG flags;
+    } info{ sizeof info };
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    const bool ok = NtQueryInformationProcess(process, ProcessBasicInformation, &info, sizeof info, nullptr) >= 0;
+    CloseHandle(process);
+    return ok && (info.flags & 0x10);
+}
+
+// Следит, чтобы помощник был в каждом нужном процессе: Windows их иногда перезапускает.
 void Keeper() {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    DWORD dressed = 0;
-    int failures = 0;
-    for (DWORD wait = 0; WaitForSingleObject(g_quit, wait) == WAIT_TIMEOUT; wait = 2000) {
-        DWORD explorer = 0;
-        GetWindowThreadProcessId(FindWindowW(L"Shell_TrayWnd", nullptr), &explorer);
-        if (!explorer || explorer == dressed || failures >= 6) {
-            ShowAgentLog();
-            continue;
+    for (DWORD wait = 0; WaitForSingleObject(g_quit, wait) == WAIT_TIMEOUT; wait = 400) {
+        const auto found = FindProcesses();
+        int on = 0, failed = 0;
+        for (Target& t : g_targets) {
+            const auto it = found.find(t.name);
+            const DWORD pid = it == found.end() ? 0 : it->second;
+            if (pid != t.pid) {
+                // Новый процесс ещё строит окно, даём ему время.
+                t.next = t.pid ? GetTickCount64() + 2500 : 0;
+                {
+                    std::lock_guard lock(g_targetsLock);
+                    Disconnect(t);
+                }
+                t.pid = pid;
+                t.failures = 0;
+            }
+            ShowLog(t);
+            if (!t.on && pid && GetTickCount64() >= t.next && !Asleep(pid)) {
+                t.on = Connect(t);
+                t.failures = t.on ? 0 : t.failures + 1;
+                t.next = GetTickCount64() + std::min(60000, 1500 << std::min(t.failures, 6));
+            }
+            on += t.on;
+            failed += t.failures >= 5;
         }
-        if (dressed) {
-            // Новый Проводник ещё строит панель.
-            dressed = 0;
-            if (WaitForSingleObject(g_quit, 3000) == WAIT_OBJECT_0) break;
-        }
-        ResetEvent(g_ready);
-        if (Connect(explorer)) {
-            dressed = explorer;
-            failures = 0;
-            ShowAgentLog();
+        if (on) {
             Tell(T(L"Стиль включён", L"The style is on"));
-            continue;
+        } else if (failed) {
+            Tell(T(L"Не удалось подключиться. Нужна Windows 11 22H2 или новее, и мог помешать антивирус",
+                   L"Could not connect. Windows 11 22H2 or newer is required, or an antivirus got in the way"), true);
+        } else {
+            Tell(WaitingText());
         }
-        failures++;
-        ShowAgentLog();
-        if (failures == 6) Tell(T(L"Не удалось подключиться к панели задач. Нужна Windows 11 22H2 или новее, и мог помешать антивирус",
-                                  L"Could not reach the taskbar. Windows 11 22H2 or newer is required, or an antivirus got in the way"), true);
     }
-    SetEvent(g_stop);
-    if (dressed) WaitForSingleObject(g_gone, 9000);
-    ShowAgentLog();
+    for (Target& t : g_targets)
+        if (t.on) SetEvent(t.link[kStop]);
+    const ULONGLONG end = GetTickCount64() + 8000;
+    for (Target& t : g_targets) {
+        // Спящий процесс вернёт прежний вид, когда проснётся: увидит, что настройщик закрыт.
+        if (t.on && !Asleep(t.pid)) {
+            const ULONGLONG now = GetTickCount64();
+            WaitForSingleObject(t.link[kGone], now < end ? static_cast<DWORD>(end - now) : 0);
+        }
+        Disconnect(t);
+    }
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
 void Commit() {
-    WriteAll(File(L"style.txt"), Narrow(BuildRules()));
-    SetEvent(g_apply);
+    std::lock_guard lock(g_targetsLock);
+    g_style = BuildRules();
+    WriteAll(File(L"style.txt"), Narrow(g_style));
+    for (Target& t : g_targets) {
+        if (!t.on || !t.channel) continue;
+        wcsncpy(t.channel->style, g_style.c_str(), std::size(t.channel->style) - 1);
+        SetEvent(t.link[kApply]);
+    }
 }
 
 // ---------------------------------------------------------------- Окно
@@ -952,19 +1301,9 @@ void Commit() {
 constexpr COLORREF kGround = RGB(0x15, 0x18, 0x1C), kCard = RGB(0x1D, 0x21, 0x26), kRaised = RGB(0x2A, 0x30, 0x37), kLine = RGB(0x3A, 0x42, 0x4A),
                    kText = RGB(0xED, 0xEE, 0xEA), kMuted = RGB(0x9D, 0xA5, 0xAC), kAccent = RGB(0xF4, 0xA6, 0x3C), kOnAccent = RGB(0x1D, 0x14, 0x05),
                    kBad = RGB(0xF0, 0x83, 0x77);
-constexpr int kWidth = 760, kHeight = 612;
+constexpr int kWidth = 760;
 constexpr UINT_PTR kApplyTimer = 1, kWatchTimer = 2;
 
-enum class Look { Preset, Choice, Swatch, Slider, Check, Button };
-struct Widget {
-    Look look;
-    RECT box;  // при 96 dpi
-    std::wstring text;
-    std::function<bool()> on;
-    std::function<void(int)> act;  // для ползунка новое значение, для остальных ноль
-    int data = 0;
-};
-std::vector<Widget> g_widgets;
 int g_hot = -1, g_focus = -1, g_drag = -1, g_dpi = 96;
 HFONT g_font, g_small, g_strong, g_title;
 
@@ -993,52 +1332,36 @@ void PickColor() {
 
 void MakeWidgets() {
     g_widgets.clear();
-    const auto add = [](Look look, int x, int y, int w, int h, const wchar_t* text, std::function<bool()> on, std::function<void(int)> act, int data = 0) {
-        g_widgets.push_back({ look, { x, y, x + w, y + h }, text, std::move(on), std::move(act), data });
-    };
-    for (int i = 0; i < 6; i++) {
+    g_titles = { { 24, 86, T(L"Готовые стили", L"Ready-made styles") }, { 392, 86, T(L"Фон", L"Background") }, { 392, 196, T(L"Цвет", L"Color") } };
+    for (int i = 0; i < static_cast<int>(std::size(kPresets)); i++) {
         const Preset& p = kPresets[i];
-        add(Look::Preset, 24 + i % 2 * 176, 112 + i / 2 * 62, 168, 54, T(p.ru, p.en),
+        Add(Look::Preset, 24 + i % 2 * 176, 112 + i / 2 * 52, 168, 46, T(p.ru, p.en),
             [i] { return std::all_of(std::begin(kFields), std::end(kFields), [&](const Field& f) { return g_options.*f.value == kPresets[i].options.*f.value; }); },
             [i](int) { g_options = kPresets[i].options; Changed(); }, i);
     }
-    const auto choice = [&](int x, int y, int w, int Options::*field, int value, const wchar_t* text) {
-        add(Look::Choice, x, y, w, 34, text, [=] { return g_options.*field == value; }, [=](int) { g_options.*field = value; Changed(); });
-    };
-    choice(24, 336, 168, &Options::island, 0, T(L"Полоса", L"Strip"));
-    choice(200, 336, 168, &Options::island, 1, T(L"Остров", L"Island"));
-    choice(24, 410, 168, &Options::round, 0, T(L"Обычные", L"Regular"));
-    choice(200, 410, 168, &Options::round, 1, T(L"Круглые", L"Rounded"));
-
-    const wchar_t* backgrounds[] = { T(L"Как в Windows", L"Windows"), T(L"Прозрачный", L"Clear"), T(L"Цвет", L"Color"), T(L"Матовый", L"Frosted"), T(L"Градиент", L"Gradient") };
-    for (int i = 0; i < 3; i++) choice(392 + i * 117, 112, 110, &Options::background, i, backgrounds[i]);
-    for (int i = 3; i < 5; i++) choice(392 + (i - 3) * 176, 152, 168, &Options::background, i, backgrounds[i]);
+    Choice(392, 112, 110, &Options::background, kNative, T(L"Как в Windows", L"Windows"));
+    Choice(509, 112, 110, &Options::background, kClear, T(L"Прозрачный", L"Clear"));
+    Choice(626, 112, 110, &Options::background, kGlass, T(L"Стекло", L"Glass"));
+    Choice(392, 152, 80, &Options::background, kGlow, T(L"Сияние", L"Glow"));
+    Choice(480, 152, 80, &Options::background, kAcrylic, T(L"Матовый", L"Frosted"));
+    Choice(568, 152, 80, &Options::background, kSolid, T(L"Цвет", L"Color"));
+    Choice(656, 152, 80, &Options::background, kGradient, T(L"Градиент", L"Gradient"));
     const wchar_t* tones[] = { T(L"Свой", L"Own"), T(L"По обоям", L"Wallpaper"), T(L"По часам", L"Daytime") };
-    for (int i = 0; i < 3; i++) choice(392 + i * 117, 228, 110, &Options::tone, i, tones[i]);
+    for (int i = 0; i < 3; i++) Choice(392 + i * 117, 222, 110, &Options::tone, i, tones[i]);
     for (int i = 0; i < 7; i++) {
         const int color = kSwatches[i];
-        add(Look::Swatch, 392 + i * 44, 270, 36, 34, L"", [=] { return g_options.tone == kOwn && g_options.color == color; },
+        Add(Look::Swatch, 392 + i * 44, 264, 36, 34, L"", [=] { return g_options.tone == kOwn && g_options.color == color; },
             [=](int) { g_options.color = color; g_options.tone = kOwn; Changed(); }, color);
     }
-    add(Look::Button, 392 + 7 * 44, 270, 36, 34, L"+", nullptr, [](int) { PickColor(); });
-    add(Look::Slider, 500, 322, 190, 28, L"", nullptr, [](int v) { if (g_options.density != v) { g_options.density = v; Changed(); } });
-    const wchar_t* texts[] = { T(L"Сами", L"Auto"), T(L"Белые", L"White"), T(L"Чёрные", L"Black") };
-    for (int i = 0; i < 3; i++) choice(392 + i * 117, 410, 110, &Options::text, i, texts[i]);
-
-    const auto check = [&](int x, int y, int Options::*field, const wchar_t* text) {
-        add(Look::Check, x, y, 344, 28, text, [=] { return g_options.*field != 0; }, [=](int) { g_options.*field = !(g_options.*field); Changed(); });
-    };
-    check(24, 460, &Options::noLine, T(L"Убрать линию над панелью", L"Remove the line above the taskbar"));
-    check(24, 490, &Options::accent, T(L"Полоски приложений в цвет панели", L"Tint the app indicators"));
-    check(24, 520, &Options::noCorner, T(L"Убрать угол «Показать рабочий стол»", L"Remove the Show desktop corner"));
-    check(392, 460, &Options::noDate, T(L"Скрыть дату", L"Hide the date"));
-    check(392, 490, &Options::noChevron, T(L"Скрыть стрелку у значков", L"Hide the tray arrow"));
-    check(392, 520, &Options::noLanguage, T(L"Скрыть язык", L"Hide the language"));
-    add(Look::Button, 24, 562, 168, 34, T(L"Свои правила", L"Custom rules"), nullptr, [](int) { OpenRules(); });
-    add(Look::Button, 200, 562, 168, 34, T(L"Вернуть вид Windows", L"Back to Windows look"), nullptr, [](int) {
+    Add(Look::Button, 392 + 7 * 44, 264, 36, 34, L"+", nullptr, [](int) { PickColor(); });
+    Slider(310, &Options::density, 100, T(L"Плотность", L"Density"), L"%");
+    Slider(338, &Options::radius, 30, T(L"Скругление", L"Corners"), L"");
+    PluginWidgets();
+    Add(Look::Button, 24, kHeight - 50, 168, 34, T(L"Свои правила", L"Custom rules"), nullptr, [](int) { OpenRules(); });
+    Add(Look::Button, 200, kHeight - 50, 168, 34, T(L"Вернуть вид Windows", L"Back to Windows look"), nullptr, [](int) {
         g_options = {};
         g_options.background = kNative;
-        g_options.noLine = 0;
+        g_options.menus = 0;
         Changed();
     });
 }
@@ -1050,7 +1373,7 @@ void Text(HDC dc, const std::wstring& text, RECT box, HFONT font, COLORREF color
     DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &box, how | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
-void Round(HDC dc, const RECT& r, COLORREF fill, COLORREF line, int radius = 12) {
+void Round(HDC dc, const RECT& r, COLORREF fill, COLORREF line, int radius) {
     HBRUSH brush = CreateSolidBrush(fill);
     HPEN pen = CreatePen(PS_SOLID, 1, line);
     HGDIOBJ b = SelectObject(dc, brush), p = SelectObject(dc, pen);
@@ -1059,31 +1382,39 @@ void Round(HDC dc, const RECT& r, COLORREF fill, COLORREF line, int radius = 12)
     DeleteObject(SelectObject(dc, p));
 }
 
-// Кусочек рабочего стола с панелью: так стиль виден до щелчка.
+// Кусочек рабочего стола: так стиль виден до щелчка.
 void PaintPreview(HDC dc, const RECT& r, const Options& o) {
     const int tone = o.tone == kWallpaper ? WallpaperColor() : o.tone == kDaytime ? DaytimeColor() : o.color;
-    const int desk = 0x35526E, partner = Partner(tone);
-    const double alpha = o.background == kClear ? 0 : o.density / 100.0;
-    HRGN clip = CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, S(8), S(8));
-    SelectClipRgn(dc, clip);
-    HBRUSH back = CreateSolidBrush(Ref(desk));
-    FillRect(dc, &r, back);
-    DeleteObject(back);
-    RECT bar = { r.left, r.bottom - S(16), r.right, r.bottom };
-    if (o.island) bar = { r.left + S(4), r.bottom - S(18), r.right - S(4), r.bottom - S(3) };
-    if (o.island) {
-        Round(dc, bar, Ref(Mix(desk, tone, alpha)), Ref(Mix(desk, tone, alpha)), 8);
-    } else {
-        for (int x = bar.left; x < bar.right; x++) {
-            const double t = static_cast<double>(x - bar.left) / (bar.right - bar.left);
-            const RECT line = { x, bar.top, x + 1, bar.bottom };
-            SetBkColor(dc, Ref(Mix(desk, o.background == kGradient ? Mix(tone, partner, t) : tone, alpha)));
+    const int partner = Partner(tone);
+    const double d = o.density / 100.0;
+    const double alpha = o.background == kClear ? 0 : o.background == kGlass ? 0.2 + d : o.background == kGlow ? 0.35 + 0.3 * d : d;
+    const auto desk = [&](int x) { return Mix(0x2F6F9F, 0xC2607A, static_cast<double>(x - r.left) / (r.right - r.left)); };
+    const auto fill = [&](const RECT& box, auto color) {
+        for (int x = box.left; x < box.right; x++) {
+            const RECT line = { x, box.top, x + 1, box.bottom };
+            SetBkColor(dc, Ref(color(x)));
             ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &line, nullptr, 0, nullptr);
         }
+    };
+    HRGN clip = CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, S(8), S(8));
+    SelectClipRgn(dc, clip);
+    fill(r, desk);
+    const RECT part = PreviewPart(r, o);
+    HRGN shape = CreateRoundRectRgn(part.left, part.top, part.right + 1, part.bottom + 1, S(o.radius / 2), S(o.radius / 2));
+    ExtSelectClipRgn(dc, shape, RGN_AND);
+    const auto plate = [&](int x) {
+        const double t = static_cast<double>(x - part.left) / (part.right - part.left);
+        return Mix(desk(x), o.background == kGradient ? Mix(tone, partner, t) : tone, alpha);
+    };
+    fill(part, plate);
+    if (o.border) {
+        HBRUSH line = CreateSolidBrush(Ref(Mix(plate((part.left + part.right) / 2), 0xFFFFFF, 0.3)));
+        FrameRgn(dc, shape, line, 1, 1);
+        DeleteObject(line);
     }
-    const int middle = (bar.left + bar.right) / 2, y = (bar.top + bar.bottom) / 2;
-    for (int i = -1; i <= 1; i++) Round(dc, { middle + S(i * 10 - 3), y - S(3), middle + S(i * 10 + 3), y + S(3) }, RGB(255, 255, 255), RGB(255, 255, 255), o.round ? 6 : 2);
+    PreviewDots(dc, part, o);
     SelectClipRgn(dc, nullptr);
+    DeleteObject(shape);
     DeleteObject(clip);
 }
 
@@ -1108,7 +1439,8 @@ void PaintWidget(HDC dc, size_t i) {
             if (on) Round(dc, { r.left + 1, r.top + 1, r.right - 1, r.bottom - 1 }, Ref(w.data), kAccent);
             break;
         case Look::Slider: {
-            const int y = (r.top + r.bottom) / 2, x = r.left + (r.right - r.left) * g_options.density / 100, k = S(8);
+            const int value = g_options.*w.field, y = (r.top + r.bottom) / 2, x = r.left + MulDiv(r.right - r.left, value, w.data), k = S(7);
+            Text(dc, std::to_wstring(value) + w.text, { r.right + S(12), r.top, r.right + S(52), r.bottom }, g_small, kMuted);
             Round(dc, { r.left, y - S(2), r.right, y + S(2) }, kLine, kLine, 4);
             Round(dc, { r.left, y - S(2), std::max<LONG>(x, r.left + S(4)), y + S(2) }, kAccent, kAccent, 4);
             Round(dc, { x - k, y - k, x + k, y + k }, kAccent, focus || hot ? kText : kAccent, 16);
@@ -1137,17 +1469,9 @@ void Paint(HDC dc) {
     HBRUSH ground = CreateSolidBrush(kGround);
     FillRect(dc, &all, ground);
     DeleteObject(ground);
-    Text(dc, T(L"Стиль панели задач", L"Taskbar style"), S(RECT{ 24, 16, 736, 48 }), g_title, kText);
+    Text(dc, kName, S(RECT{ 24, 16, 736, 48 }), g_title, kText);
     Text(dc, g_status, S(RECT{ 24, 50, 736, 72 }), g_small, g_bad ? kBad : kMuted);
-    const struct {
-        int x, y;
-        const wchar_t* text;
-    } titles[] = { { 24, 86, T(L"Готовые стили", L"Ready-made styles") }, { 24, 310, T(L"Форма", L"Shape") },
-                   { 24, 384, T(L"Кнопки", L"Buttons") },                  { 392, 86, T(L"Фон", L"Background") },
-                   { 392, 202, T(L"Цвет", L"Color") },                    { 392, 325, T(L"Плотность", L"Density") },
-                   { 392, 384, T(L"Часы и значки", L"Clock and icons") } };
-    for (const auto& t : titles) Text(dc, t.text, S(RECT{ t.x, t.y, t.x + 340, t.y + 22 }), g_strong, kText);
-    Text(dc, std::to_wstring(g_options.density) + L"%", S(RECT{ 696, 322, 740, 350 }), g_small, kMuted);
+    for (const Title& t : g_titles) Text(dc, t.text, S(RECT{ t.x, t.y, t.x + 340, t.y + 22 }), g_strong, kText);
     for (size_t i = 0; i < g_widgets.size(); i++) PaintWidget(dc, i);
 }
 
@@ -1170,7 +1494,7 @@ int At(LPARAM l) {
 
 void Slide(int i, int x) {
     const RECT r = S(g_widgets[i].box);
-    g_widgets[i].act(std::clamp(MulDiv(x - r.left, 100, r.right - r.left), 0, 100));
+    g_widgets[i].act(std::clamp(MulDiv(x - r.left, g_widgets[i].data, r.right - r.left), 0, g_widgets[i].data));
 }
 
 void Show() {
@@ -1245,11 +1569,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT m, WPARAM w, LPARAM l) {
             if (g_focus >= 0) {
                 const bool slider = g_widgets[g_focus].look == Look::Slider;
                 if ((w == VK_SPACE || w == VK_RETURN) && !slider) g_widgets[g_focus].act(0);
-                if (slider && (w == VK_LEFT || w == VK_RIGHT)) g_widgets[g_focus].act(std::clamp(g_options.density + (w == VK_LEFT ? -5 : 5), 0, 100));
+                if (slider && (w == VK_LEFT || w == VK_RIGHT)) {
+                    const Widget& s = g_widgets[g_focus];
+                    const int step = std::max(1, s.data / 30);
+                    s.act(std::clamp(g_options.*s.field + (w == VK_LEFT ? -step : step), 0, s.data));
+                }
             }
             repaint();
             return 0;
         }
+        case WM_DISPLAYCHANGE: SetTimer(window, kApplyTimer, 2500, nullptr); return 0;  // панель перестраивается под новый экран
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps;
@@ -1294,9 +1623,9 @@ void UiThread(HANDLE started) {
     type.hInstance = inst;
     type.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-    type.lpszClassName = L"ColertTaskbarStyler";
+    type.lpszClassName = kWindowClass;
     RegisterClassW(&type);
-    g_window = CreateWindowExW(0, type.lpszClassName, T(L"Стиль панели задач", L"Taskbar style"), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT,
+    g_window = CreateWindowExW(0, type.lpszClassName, kName, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT,
                                CW_USEDEFAULT, 10, 10, nullptr, nullptr, inst, nullptr);
     if (!g_window) {
         SetEvent(started);
@@ -1305,15 +1634,16 @@ void UiThread(HANDLE started) {
     const BOOL dark = TRUE;
     DwmSetWindowAttribute(g_window, 20, &dark, sizeof dark);  // тёмный заголовок
     g_dpi = static_cast<int>(GetDpiForWindow(g_window));
-    g_status = T(L"Подключаюсь к панели задач", L"Connecting to the taskbar");
+    g_status = T(L"Подключаюсь", L"Connecting");
     const bool first = GetFileAttributesW(File(L"style.ini").c_str()) == INVALID_FILE_ATTRIBUTES;
     LoadOptions();
     MakeFonts();
     MakeWidgets();
     RulesChanged();
     SaveOptions();
-    WriteAll(File(L"agent.log"), "");
-    WriteAll(File(L"style.txt"), Narrow(BuildRules()));
+    DeleteFileW(File(L"agent.log").c_str());  // осталось от первой версии
+    for (const wchar_t* name : kProcesses) g_targets.push_back({ .name = name });
+    Commit();
     SetTimer(g_window, kWatchTimer, 1500, nullptr);
     if (first) Show();
     SetEvent(started);
@@ -1326,11 +1656,14 @@ void UiThread(HANDLE started) {
     CoUninitialize();
 }
 
-// Проводник загружает копию: иначе основной файл был бы занят и плагин нельзя было бы обновить.
+// Процессы Windows загружают копию: иначе основной файл был бы занят и плагин нельзя было бы обновить.
 bool MakeCopy() {
-    const std::wstring dir = ColertDataDir();
+    wchar_t temp[MAX_PATH + 1];
+    GetTempPathW(ARRAYSIZE(temp), temp);
+    const std::wstring dir = std::wstring(temp) + L"Colert", start = dir + L"\\" + kWindowClass + L"-";
+    CreateDirectoryW(dir.c_str(), nullptr);
     WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW((dir + L"\\agent-*.dll").c_str(), &found);
+    HANDLE search = FindFirstFileW((start + L"*.dll").c_str(), &found);
     if (search != INVALID_HANDLE_VALUE) {
         do DeleteFileW((dir + L"\\" + found.cFileName).c_str());
         while (FindNextFileW(search, &found));
@@ -1338,13 +1671,36 @@ bool MakeCopy() {
     }
     wchar_t self[MAX_PATH * 2];
     GetModuleFileNameW(ThisModule(), self, MAX_PATH * 2);
-    g_copy = dir + L"\\agent-" + std::to_wstring(GetCurrentProcessId()) + L".dll";
-    return CopyFileW(self, g_copy.c_str(), FALSE);
+    g_copy = start + std::to_wstring(GetCurrentProcessId()) + L".dll";
+    if (!CopyFileW(self, g_copy.c_str(), FALSE)) return false;
+    // Меню и центр уведомлений работают в песочнице и читают только то, что разрешено всем приложениям Windows.
+    PACL old = nullptr, access = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (GetNamedSecurityInfoW(g_copy.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &descriptor) == ERROR_SUCCESS) {
+        BYTE sids[2][SECURITY_MAX_SID_SIZE];
+        EXPLICIT_ACCESSW allow[2]{};
+        for (int i = 0; i < 2; i++) {
+            auto* sid = reinterpret_cast<SID*>(sids[i]);
+            SID_IDENTIFIER_AUTHORITY apps = { { 0, 0, 0, 0, 0, 15 } };
+            InitializeSid(sid, &apps, 2);
+            *GetSidSubAuthority(sid, 0) = 2;  // S-1-15-2-1 и S-1-15-2-2
+            *GetSidSubAuthority(sid, 1) = i + 1;
+            allow[i].grfAccessPermissions = GENERIC_READ | GENERIC_EXECUTE;
+            allow[i].grfAccessMode = GRANT_ACCESS;
+            allow[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            allow[i].Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
+        }
+        if (SetEntriesInAclW(2, allow, old, &access) == ERROR_SUCCESS)
+            SetNamedSecurityInfoW(g_copy.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, access, nullptr);
+        LocalFree(access);
+        LocalFree(descriptor);
+    }
+    return true;
 }
 
 }  // namespace
 
-// Через эту функцию Windows получает помощника внутри Проводника.
+// Через эту функцию Windows получает помощника.
 extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID type, REFIID id, void** out) {
     *out = nullptr;
     if (type != kAgentClass) return CLASS_E_CLASSNOTAVAILABLE;
@@ -1356,14 +1712,12 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID type,
 extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FALSE; }
 
 BOOL ColertStart() {
-    wchar_t target[MAX_PATH * 4];
-    if (GetEnvironmentVariableW(kTarget, target, ARRAYSIZE(target))) {
+    wchar_t target[256];
+    if (GetEnvironmentVariableW(kTargetVariable, target, ARRAYSIZE(target))) {
         wchar_t* data = nullptr;
-        const DWORD explorer = wcstoul(target, &data, 10);
-        ExitProcess(static_cast<UINT>(Inject(explorer, data + 1)));
+        const DWORD pid = wcstoul(target, &data, 10);
+        ExitProcess(static_cast<UINT>(Inject(pid, data + 1)));
     }
-    const DWORD self = GetCurrentProcessId();
-    g_ready = SharedEvent(L"ready", self), g_apply = SharedEvent(L"apply", self), g_stop = SharedEvent(L"stop", self), g_gone = SharedEvent(L"gone", self);
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!MakeCopy()) {
         ColertLog(L"Не удалось подготовить файлы, ошибка %lu", GetLastError());
@@ -1384,6 +1738,6 @@ extern "C" __declspec(dllexport) void ColertOpen() {
 void ColertStop() {
     if (HWND w = g_window) PostMessageW(w, WM_APP, 0, 0);
     if (g_ui.joinable()) g_ui.join();
-    // Если Проводник ещё держит копию, её удалит следующий запуск или удаление плагина.
+    // Если Windows ещё держит копию, её удалит следующий запуск или удаление плагина.
     for (int i = 0; i < 10 && !DeleteFileW(g_copy.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND; i++) Sleep(100);
 }

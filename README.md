@@ -6,6 +6,9 @@
 | Название | Что делает | Код |
 |---|---|---|
 | Battery Live | Заряд беспроводных мышей, клавиатур, наушников и геймпадов на панели задач | [plugins/battery-live](plugins/battery-live) |
+| Windows 11 Стили Панели Задач | Стеклянная, цветная или парящая островом панель задач | [plugins/taskbar-styler](plugins/taskbar-styler) |
+| Windows 11 Стили Меню | Стили меню «Пуск» и окна поиска | [plugins/start-menu-styler](plugins/start-menu-styler) |
+| Windows 11 Стили Центра Уведомлений | Стили уведомлений, календаря и быстрых настроек | [plugins/notification-center-styler](plugins/notification-center-styler) |
 
 ## Как устроен репозиторий
 
@@ -15,7 +18,7 @@ plugins/
     main.cpp          весь код и паспорт
     icon.png          значок: квадратный PNG до 1 МБ
     photos/           снимки 1.png, 2.png…: PNG или JPG до 8 МБ
-drafts/                ещё не в каталоге: ставится только по ссылке на main.cpp
+shared/                общий код трёх плагинов со стилями, после правки запустите tools/bundle.py
 tools/                 скрипты для владельца
 index.json             список для приложения, GitHub собирает его сам
 ```
@@ -38,6 +41,7 @@ index.json             список для приложения, GitHub соби
 ## Лицензии
 
 Лицензия каждого файла указана в его паспорте.
+Идея плагинов со стилями и названия элементов Windows взяты у модов m417z для Windhawk, код написан заново.
 Battery Live основан на [Wireless Device Battery Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor)
 автора krisgfx9, GPL-3.0-or-later. Обновить его из версии для Windhawk:
 `python tools/port_battery_live.py battery-live.wh.cpp 1.0.4 "Что нового"`
