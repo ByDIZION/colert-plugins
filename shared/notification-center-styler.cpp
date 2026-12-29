@@ -5,7 +5,8 @@
 // {A3E51C77-0D2F-4B96-8F1A-64C0B7D95E28}
 constexpr GUID kAgentClass = { 0xa3e51c77, 0x0d2f, 0x4b96, { 0x8f, 0x1a, 0x64, 0xc0, 0xb7, 0xd9, 0x5e, 0x28 } };
 constexpr wchar_t kWindowClass[] = L"ColertNotificationCenterStyler";
-constexpr const wchar_t* kProcesses[] = { L"ShellExperienceHost.exe", L"ShellHost.exe" };
+constexpr bool kWinUi = false, kKeepIsland = true;
+constexpr const wchar_t* kProcesses[] = { L"ShellExperienceHost.exe", L"ShellHost.exe", L"explorer.exe" };
 //@plugin
 const wchar_t* const kName = T(L"Стили центра уведомлений", L"Notification center styles");
 constexpr int kHeight = 556;
@@ -23,9 +24,17 @@ constexpr Preset kPresets[] = {
 
 const wchar_t* WaitingText() { return T(L"Откройте центр уведомлений, и стиль применится", L"Open the notification center and the style will apply"); }
 
-std::wstring PluginRules() {
+std::wstring PluginRules(const std::wstring& process) {
     const Options& o = g_options;
     std::wstring s;
+    if (process == L"explorer.exe") {
+        // Из всего, что рисует Проводник, сюда относятся выбор раскладки и окошко громкости.
+        if (!o.menus || (o.background == kNative && !o.border)) return s;
+        s += L"WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter > Grid, Grid#ConfirmatorMainGrid\n" + Plate(std::min(o.radius, 12));
+        if (o.background != kNative)
+            s += L"WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher > ContentControl > ContentPresenter > Grid > Grid\n  Background = Transparent\n";
+        return s;
+    }
     // Уведомления, календарь, быстрые настройки и плеер.
     if (o.background != kNative || o.border)
         s += L"Grid#NotificationCenterGrid, Grid#CalendarCenterGrid, Grid#ControlCenterRegion, Grid#MediaTransportControlsRegion\n" + Plate(o.radius);
@@ -46,11 +55,13 @@ std::wstring PluginRules() {
     return s + Hide(o.hideD, L"ScrollBar#VerticalScrollBar");
 }
 
+void PluginWindows(bool) {}
+
 void PluginWidgets() {
     g_titles.push_back({ 24, 330, T(L"Вид", L"Look") });
     Check(24, 354, &Options::border, T(L"Тонкая светлая рамка", L"Thin light border"));
     Check(24, 381, &Options::accent, T(L"Всплывающие уведомления в том же стиле", L"Same style for pop-up notifications"));
-    Check(24, 408, &Options::menus, T(L"Меню значков панели задач в том же стиле", L"Same style for taskbar icon menus"));
+    Check(24, 408, &Options::menus, T(L"Раскладка, громкость и меню значков", L"Layout switcher, volume, icon menus"));
     g_titles.push_back({ 392, 376, T(L"Скрыть лишнее", L"Hide the extras") });
     Check(392, 400, &Options::hideA, T(L"Фокусировку под календарём", L"Focus under the calendar"));
     Check(392, 427, &Options::hideB, T(L"Плеер над быстрыми настройками", L"Player above quick settings"));

@@ -5,6 +5,7 @@
 // {2B9D6A10-7C44-4E0B-9A53-1D6C8E2F7A41}
 constexpr GUID kAgentClass = { 0x2b9d6a10, 0x7c44, 0x4e0b, { 0x9a, 0x53, 0x1d, 0x6c, 0x8e, 0x2f, 0x7a, 0x41 } };
 constexpr wchar_t kWindowClass[] = L"ColertStartMenuStyler";
+constexpr bool kWinUi = false, kKeepIsland = true;
 constexpr const wchar_t* kProcesses[] = { L"StartMenuExperienceHost.exe", L"SearchHost.exe" };
 //@plugin
 const wchar_t* const kName = T(L"Стили меню «Пуск»", L"Start menu styles");
@@ -23,7 +24,7 @@ constexpr Preset kPresets[] = {
 
 const wchar_t* WaitingText() { return T(L"Откройте меню «Пуск», и стиль применится", L"Open the Start menu and the style will apply"); }
 
-std::wstring PluginRules() {
+std::wstring PluginRules(const std::wstring& process) {
     const Options& o = g_options;
     std::wstring s;
     // Меню «Пуск», панель телефона рядом с ним и окно поиска.
@@ -37,16 +38,25 @@ std::wstring PluginRules() {
     }
     if (o.menus && o.background != kNative)
         s += L"MenuFlyoutPresenter > Border, StartMenu.FolderModal > Grid > Border, ToolTip > ContentPresenter#LayoutRoot\n" + Plate(std::min(o.radius, 12));
+    if (o.island && process == L"StartMenuExperienceHost.exe") s += L"Grid#TopLevelHeader\n  Colert.Split = " + std::to_wstring(o.island) + L"\n";
+    if (o.island == 1 && process == L"StartMenuExperienceHost.exe")
+        s += L"GridView#AllAppsGrid > Border > Grid > ScrollViewer > Border#Root > Grid > ScrollContentPresenter > ItemsPresenter > ItemsWrapGrid\n  Margin = 32,0,32,14\n"
+             L"Grid#AllListHeading > TextBlock#AllListHeadingText\n  Margin = 43,6,12,7\nGrid#AllListHeading > DropDownButton#ViewSelectionButton\n  Margin = 0,0,32,0\n";
     s += Hide(o.hideA, L"Grid#TopLevelSuggestionsRoot, Grid#TopLevelSuggestionsContainer, Grid#NoTopLevelSuggestionsText, Grid#SuggestionsParentContainer, Grid#TopLevelSuggestionsListHeader, Grid#ShowMoreSuggestions");
     s += Hide(o.hideB, L"StartMenu.StartMenuCompanion#RightCompanion");
     s += Hide(o.hideC, L"TextBlock#UserTileNameText");
     return s + Hide(o.hideD, L"StartMenu.SearchBoxToggleButton, StartDocked.SearchBoxToggleButton");
 }
 
+void PluginWindows(bool) {}
+
 void PluginWidgets() {
     g_titles.push_back({ 24, 330, T(L"Вид", L"Look") });
     Check(24, 354, &Options::border, T(L"Тонкая светлая рамка", L"Thin light border"));
     Check(24, 381, &Options::menus, T(L"Папки и меню в том же стиле", L"Same style for folders and menus"));
+    g_titles.push_back({ 24, 416, T(L"Все приложения в новом меню", L"All apps in the new menu") });
+    const wchar_t* places[] = { T(L"Снизу", L"Below"), T(L"Справа", L"On the right"), T(L"Скрыть", L"Hidden") };
+    for (int i = 0; i < 3; i++) Choice(24 + i * 117, 440, 110, &Options::island, i, places[i]);
     g_titles.push_back({ 392, 376, T(L"Скрыть лишнее", L"Hide the extras") });
     Check(392, 400, &Options::hideA, T(L"Рекомендуем", L"Recommended"));
     Check(392, 427, &Options::hideB, T(L"Панель телефона", L"Phone panel"));

@@ -9,6 +9,7 @@
 | Windows 11 Стили Панели Задач | Стеклянная, цветная или парящая островом панель задач | [plugins/taskbar-styler](plugins/taskbar-styler) |
 | Windows 11 Стили Меню | Стили меню «Пуск» и окна поиска | [plugins/start-menu-styler](plugins/start-menu-styler) |
 | Windows 11 Стили Центра Уведомлений | Стили уведомлений, календаря и быстрых настроек | [plugins/notification-center-styler](plugins/notification-center-styler) |
+| Windows 11 Стили Проводника | Стили окон папок: вкладки, строка адреса, меню | [plugins/file-explorer-styler](plugins/file-explorer-styler) |
 
 ## Как устроен репозиторий
 
@@ -18,7 +19,7 @@ plugins/
     main.cpp          весь код и паспорт
     icon.png          значок: квадратный PNG до 1 МБ
     photos/           снимки 1.png, 2.png…: PNG или JPG до 8 МБ
-shared/                общий код трёх плагинов со стилями, после правки запустите tools/bundle.py
+shared/                общий код четырёх плагинов со стилями, после правки запустите tools/bundle.py
 tools/                 скрипты для владельца
 index.json             список для приложения, GitHub собирает его сам
 ```

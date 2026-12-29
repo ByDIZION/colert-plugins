@@ -5,6 +5,7 @@
 // {6E0F4C2B-93B1-4B7C-8D0E-5C1F2A7B9D34}
 constexpr GUID kAgentClass = { 0x6e0f4c2b, 0x93b1, 0x4b7c, { 0x8d, 0x0e, 0x5c, 0x1f, 0x2a, 0x7b, 0x9d, 0x34 } };
 constexpr wchar_t kWindowClass[] = L"ColertTaskbarStyler";
+constexpr bool kWinUi = false, kKeepIsland = false;
 constexpr const wchar_t* kProcesses[] = { L"explorer.exe" };
 //@plugin
 const wchar_t* const kName = T(L"Стили панели задач", L"Taskbar styles");
@@ -26,13 +27,13 @@ const wchar_t* WaitingText() { return T(L"Жду панель задач", L"Wai
 // Остров: вокруг панели пустое место. Боковой отступ применяется по-разному: до середины 2026 года
 // часы и значки были отдельным соседом панели, в новых сборках Windows они стали её последним элементом.
 std::wstring Island() {
-    constexpr int gap = 4;
+    constexpr int gap = 2;
     const std::wstring m = std::to_wstring(g_options.side), g = std::to_wstring(gap), z = L",";
     const std::wstring moved = L"  Margin = " + m + z + g + L",-" + m + z + g + L"\n", repeater = L"ItemsRepeater#TaskbarFrameRepeater > ";
     return L"! Taskbar.TaskbarExtensionElement > ContentPresenter > SystemTray.SystemTrayFrame\n"
-           L"Taskbar.TaskbarFrame\n  Width = NaN\n  HorizontalAlignment = Stretch\n  Margin = " + m + L",0," + m + L",0\n"
+           L"Taskbar.TaskbarFrame\n  Width = Auto\n  HorizontalAlignment = Stretch\n  Margin = " + m + L",0," + m + L",0\n"
            L"Taskbar.TaskbarFrame > Grid#RootGrid\n  Margin = 0," + g + L",0," + g + L"\n"
-           L"SystemTray.SystemTrayFrame\n  Margin = 0," + g + z + m + z + g + L"\n  Height = NaN\n  VerticalAlignment = Stretch\n"
+           L"SystemTray.SystemTrayFrame\n  Margin = 0," + g + z + m + z + g + L"\n  Height = Auto\n  VerticalAlignment = Stretch\n"
            L"? Taskbar.TaskbarExtensionElement > ContentPresenter > SystemTray.SystemTrayFrame\n"
            L"Taskbar.TaskbarFrame > Grid#RootGrid > Taskbar.TaskbarBackground > Grid\n  Margin = " + m + z + g + z + m + z + g + L"\n"
            L"Taskbar.TaskbarFrame > Grid#RootGrid > ItemsRepeater#TaskbarFrameRepeater\n  Margin = 0,0," + std::to_wstring(2 * g_options.side) + L",0\n" +
@@ -42,10 +43,10 @@ std::wstring Island() {
            L"Taskbar.TaskbarExtensionElement > ContentPresenter > SystemTray.SystemTrayFrame ^2\n  Margin = " + std::to_wstring(g_options.side + 58) + L",0,-" +
            std::to_wstring(2 * g_options.side) + L",0\n  HorizontalAlignment = Right\n"
            L"Taskbar.TaskbarExtensionElement > ContentPresenter > SystemTray.SystemTrayFrame\n  Margin = 0," + g + z + m + z + g + L"\n"
-           L"*\n";
+           L"*\nGrid#SystemTrayFrameGrid, StackPanel#SystemTrayFrameGrid\n  Colert.CenterY = Taskbar.TaskbarFrame > Grid#RootGrid > Taskbar.TaskbarBackground > Grid\n";
 }
 
-std::wstring PluginRules() {
+std::wstring PluginRules(const std::wstring&) {
     const Options& o = g_options;
     std::wstring s;
     if (o.background != kNative || o.island) {
@@ -74,6 +75,8 @@ std::wstring PluginRules() {
     s += Hide(o.noLanguage, L"SystemTray.Stack#NonActivatableStack");
     return s + Hide(o.noCorner, L"SystemTray.Stack#ShowDesktopStack");
 }
+
+void PluginWindows(bool) {}
 
 void PluginWidgets() {
     Slider(366, &Options::side, 600, T(L"По бокам", L"Side gap"), L"");
