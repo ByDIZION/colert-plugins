@@ -2,8 +2,8 @@
   "format": 1,
   "items": [
     {
-      "description": "Показывает заряд беспроводных устройств прямо на панели задач или значками в трее. Поддерживает Logitech, Razer, SteelSeries, Corsair, HyperX, PlayStation, Xbox, Steam Controller, Bluetooth и другие устройства.\n\nЕсть окно со всеми устройствами, история заряда, уведомления, панель «Сейчас играет», громкость приложений и горячие клавиши. Настройки открываются правым щелчком по виджету.\n\nНе работает одновременно с программой BatteryHub и с модом Battery Live для Windhawk: сначала закройте или выключите их.\n\nОснован на программе Wireless Device Battery Monitor (автор krisgfx9). Перенос и изменения: dizion.",
-      "homepage": "https://github.com/krisgfx9/Wireless-Device-Battery-Monitor",
+      "description": "Показывает заряд беспроводных устройств прямо на панели задач или значками в трее. Поддерживает Logitech, Razer, SteelSeries, Corsair, HyperX, PlayStation, Xbox, Steam Controller, Bluetooth и другие устройства.\n\nЕсть окно со всеми устройствами, история заряда, уведомления, панель «Сейчас играет», громкость приложений и горячие клавиши. Настройки открываются правым щелчком по виджету.\n\nНе работает одновременно с программой BatteryHub и с модом Battery Live для Windhawk: сначала закройте или выключите их.\n\nОснован на программе Wireless Device Battery Monitor, автор krisgfx9 (github.com/krisgfx9/Wireless-Device-Battery-Monitor). Перенос и изменения: dizion.",
+      "homepage": "https://github.com/ByDIZION/colert-plugins/blob/main/battery-live/main.cpp",
       "tags": [
         "батарея",
         "аккумулятор",
@@ -20,13 +20,27 @@
       ],
       "id": "battery-live",
       "name": "Battery Live",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "kind": "plugin",
       "summary": "Заряд беспроводных мышей, клавиатур, наушников и геймпадов на панели задач",
       "author": "krisgfx9, dizion",
       "license": "GPL-3.0-or-later",
-      "sha256": "99092f082a4cb5034f718fda1795c7840d4fc1f76d0d160bc95e4293cdf6f539",
-      "icon": true
+      "sha256": "8a1359a34eb619de993270c4e7621c0eec33323bb3c19aefccda76866e146f46",
+      "icon": true,
+      "photos": [
+        {
+          "file": "1.png",
+          "sha256": "98873d8b6567177327f3886a847860699012b75f02a192e10f25bb902dc7a5b0"
+        },
+        {
+          "file": "2.png",
+          "sha256": "198a822db48c7e47237d829a812fe4f34bed2e6dd204e130f6331f6dfd9bce99"
+        },
+        {
+          "file": "3.png",
+          "sha256": "b8ebcad9fa1a5a10b98969d05d067f87b065c2c496ef686be51872ce0064ffaa"
+        }
+      ]
     }
   ]
 }
